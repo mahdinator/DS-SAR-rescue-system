@@ -149,6 +149,15 @@ Tests: 93 passing (`tests/`), including a simulated-network consensus suite and 
 - Step 7: the scripted story ran as planned: zone at 10 min (the next three jobs went into or next to it), handover offered at 25 min and accepted at 26, ic-1's later zone refused at apply, ic-2 killed at 40 min, command offered to ic-1 and accepted as acting IC at 43. Lost-aircraft alert acknowledged 38 s after it was raised. 0 errors, replicas consistent.
 - Step 6 (5 drones, 4-min swaps): naive launch: swap queue peaked at 4, longest wait 15 min, 5.1 min with no drone searching. Staggered: longest wait 2 min, queue peak 1, never without a searching drone. Victims found similar on one seed (17 vs 18).
 
+- Step 9 (5 seeds, `jam` and `jam_report` experiments): permanent full jam from 15 min:
+  no contingency 6.6 victims confirmed, 36% coverage, 3.6 false lost-aircraft alerts;
+  dock link only 17.2, 99%, 0; detect + dock link 17.6, 100%, 0, one radio-jammed alert.
+  Detection searched 18 fewer drone-minutes than the dock link alone because drones come
+  home sooner and every landing is a battery swap (next improvement: swap only when
+  needed). Breaking off after 2 min halves report delay (p95 459 to 247 s) but costs a
+  quarter of search time. All stations down 15-30 min: 169 searched cells thrown away
+  before the fix, 0 after.
+
 **Experiments (step 8)**
 - `python -m sar.tools.experiments` runs 6 experiments x variants x seeds (10 seeds = 150 runs, about 35 min with --parallel 8) at clock x50, into `results/experiments/` (runs.csv, summary.md, charts). Findings and trade-offs: [docs/RESULTS.md](RESULTS.md).
 - Mission clock is pausable and its speed adjustable from the control center (timeline published on the control channel; network protocols keep real time). Drone movement uses half-cell sub-steps so results do not depend on clock speed.

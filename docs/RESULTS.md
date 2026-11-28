@@ -1,8 +1,8 @@
 # Experiment results and what they mean
 
-Seven experiments, each a design decision tested as an A/B comparison: same scenario,
-one setting changed, ten seeds (42-51; each seed is a different map, different victim
-positions and different random rolls). Every number is measured against ground truth
+Nine experiments, each a design decision tested as an A/B comparison: same scenario,
+one setting changed, ten seeds (42-51) for experiments 1-6 and five (42-46) for 7-8
+(each seed is a different map, different victim positions and different random rolls). Every number is measured against ground truth
 from the event log. Full tables, per-run data and charts:
 [results/experiments/README.md](../results/experiments/README.md).
 
@@ -168,6 +168,80 @@ ten seeds. Spreading take-offs by one swap time removes the queue and the gaps.
 (fewer people in the first 20 minutes) and catches up. Its value is continuity: there is
 always a drone in the air, which matters for keeping eyes on an area, not for the total.
 
+## 7. A jammer over the whole area that never stops (jam)
+
+From minute 15 to the end, no radio link works anywhere on the map, base included.
+Five seeds (42-46), clock x50.
+
+| | no contingency | dock link only | detect + dock link |
+|---|---|---|---|
+| Victims confirmed (of 25) | **6.6** | 17.2 | **17.6** |
+| Coverage | 36% | 99% | 100% |
+| Drone-minutes searching | 54 | 211 | 193 |
+| Minutes with no drone searching | 65 | 2.9 | 2.4 |
+| Lost-aircraft alerts (all false) | 3.6 | 0 | 0 |
+| Radio-jammed alerts | 0 | 0 | 1 |
+| Searched cells thrown away | 0 | 0 | 0 |
+
+**Finding.** Without a contingency the mission ends when the jam starts: drones finish
+their job, land and wait, and the commander is told three or four aircraft are lost
+when they are sitting at base. With the dock link (a drone landed at base is plugged
+into the ground network) the mission goes on one sortie at a time with no radio at
+all: every landing uploads everything the drone holds and fetches its next job. It
+finds as many people as an unjammed mission (17-18). Because a live drone now closes
+its lease before the deadline, no false lost-aircraft alert is raised.
+
+**What detection adds.** Not more victims: the dock link alone does almost all of it.
+Detection gives the commander one "radio jammed" alert with its cause, and stops drones
+hovering while they ask for a job that cannot come. It also showed a weakness: home
+sooner means more landings, and every landing is a battery swap (128 against 111 in
+five seeds), so detection searched 18 fewer drone-minutes. **Improvement:** swap only
+when the battery cannot fly a useful job.
+
+**Sightings never delivered (6-8 in every variant)** are sightings still in a drone's
+outbox when the run stops: a drone at the far edge of the map, or in the air between
+uploads. With the contingency they arrive at the next landing; without it, never.
+
+**Limit.** The dock link assumes the base itself is reachable and the crew can plug
+drones in. Live reports are lost while drones are in the air: a sighting waits until
+the next landing (see 8).
+
+## 8. Jammed: finish the job, or break off to report? (jam_report)
+
+Same permanent jam. A jammed drone holding a sighting longer than a limit stops
+searching, gives the rest of its job back and flies home to deliver it.
+
+| | finish the job | break off after 10 min | break off after 2 min |
+|---|---|---|---|
+| Delivery delay, median | 174 s | 183 s | **103 s** |
+| Delivery delay, 95th pct | 459 s | 473 s | **247 s** |
+| Jobs broken off to report | 0 | 0.4 | 18.4 |
+| Drone-minutes searching | 192 | 191 | **140** |
+| Victims confirmed | 18.2 | 17.6 | 16.0 |
+
+**Finding.** Breaking off after 2 minutes halves the time before an operator sees a
+sighting (95th percentile 459 to 247 s), but costs a quarter of the search time and
+about two confirmed victims, because every early return is transit and a battery swap.
+With 10 minutes it almost never triggers: on this map a jammed drone is home within
+about 8 minutes anyway.
+
+**Trade-off.** Latency of reports against area searched. A team waiting to dispatch
+ground rescuers wants the short limit; a team still trying to find anyone wants the
+long one. The default is 10 minutes, a safety net that rarely costs search time.
+
+## 9. All stations down, and the lost-progress bug it revealed
+
+Every station crashed at minute 15 and restarted at minute 30 (`stations_down.yaml`).
+No committed decision or sighting was lost; drones kept searching their jobs and waited
+at base. But the first run showed **169 searched cells thrown away**: the new leader
+expired leases whose deadline had passed during the outage and put those jobs back at
+cell 0, because the drones' last progress lived only in memory. The same bug cost
+78 cells in a 15-minute full jam. After the fix (progress stored with coverage on disk,
+a recovery grace period for a new leader, late progress accepted while nobody holds the
+job), the same runs throw away 0 cells and jobs restart where their drones stopped
+(cells 80 and 90 instead of 0). Single runs, seed 42; the report's `progress_lost_cells`
+measures it in every run.
+
 ---
 
 ## How these map to the problems we set out to solve
@@ -179,3 +253,5 @@ always a drone in the air, which matters for keeping eyes on an area, not for th
 | Ground station removal | Raft replication, forwarding, provisional verdicts | Exp. 4: strong |
 | Area distribution | sortie-sized jobs, leases, POA x POD tasking | Exp. 5b: strong when the area exceeds flight time |
 | Battery | bingo, swap queue, staggered launch, leftover work | Exp. 6: strong |
+| Radio jamming (no radio at all) | jam detection, dock link at base, upload trips, radio-jammed alert | Exp. 7 and 8: strong |
+| Every station down at once | state on disk, recovery grace, progress with coverage, late progress | Section 9: single runs |
