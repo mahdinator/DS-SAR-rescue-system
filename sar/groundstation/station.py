@@ -16,12 +16,18 @@ operations wait (drones keep their current work).
 
 The log and the add-only sets are written to runs/<run>/state/<station>.jsonl,
 so a restarted station comes back with its state.
+
+Radio jamming: every station measures the noise on its own channel and notes
+when drones fall silent. The leader raises one radio_jammed alert (in the
+replicated log, so every station shows the same) when its channel is jammed or
+several drones went silent together, and marks it cleared when the radio is back.
 """
 from __future__ import annotations
 
 import asyncio
 import collections
 import hashlib
+import math
 import random
 import time
 from dataclasses import asdict
@@ -35,6 +41,7 @@ from ..common.messages import (
 )
 from ..common.node import Node, run_node
 from ..consensus.core import Store, make_replica
+from ..membership.detector import silent_together
 from ..world.client import WorldClient
 from .command import CommandState
 from .dedup import make_dedup
@@ -44,6 +51,8 @@ from .review import ReviewBoard
 from .tasking import Tasker
 
 SYNC_BATCH = 150
+# Results of call() that mean "try again later", not "refused".
+RETRY_REASONS = ("no leader reachable", "not leader", "not committed in time", "station starting")
 
 
 class GroundStation(Node):
@@ -63,6 +72,25 @@ class GroundStation(Node):
         self.expiring: set[tuple[int, int]] = set()
         self.revoked: dict[tuple[str, int, int], float] = {}
         self.progress_seen: dict[tuple[int, int], int] = {}
+        # Recovery grace (real seconds): a new leader expires no lease until drones have
+        # had time to reconnect and report (their outboxes empty, their job requests
+        # repeat what they finished or gave back). Like an NFS lock server after a restart.
+        grace = self.pcfg.get("recovery_grace_real_s")
+        if grace is None:
+            grace = (float(self.scenario["failure_detector"]["timeout_real_s"])
+                     + 2 * float(self.scenario["drones"]["job_retry_real_s"]))
+        self.recovery_grace = float(grace)
+        self.leader_since: float | None = None
+        jam = self.scenario["jam"]
+        self.jam_detect = bool(jam["detect"])
+        self.jam_min_drones = int(jam["alert_min_drones"])
+        self.jam_window = float(jam["alert_window_real_s"])
+        self.silent_since: dict[str, float] = {}  # drone -> when it became suspected (real)
+        self.recovered_at: dict[str, float] = {}  # drone -> when it was heard again after silence (real)
+        # Jobs whose lease ran out while their drone was silent (leader soft state): the
+        # drone may still bring back how far it got, so the job is not handed to anyone
+        # else in the first moments after that drone is heard again.
+        self.expired_silent: dict[int, str] = {}  # job -> drone that held it
         # Chain of command: replicated state (log) plus who is present (soft state).
         self.ccmd = self.scenario["command"]
         self.command = CommandState(self.ccmd)
@@ -81,6 +109,7 @@ class GroundStation(Node):
         self.drones: dict[str, dict] = {}
         self.poa: dict[tuple[int, int], float] = {}
         self.coverage_batches: dict[str, list] = {}
+        self.coverage_lease: dict[str, list] = {}  # batch id -> [job, token, progress] (durable progress)
         self.cell_passes: dict[tuple[int, int], int] = {}
         dcfg = self.scenario["dedup"]
         self.board = ReviewBoard(
@@ -154,7 +183,7 @@ class GroundStation(Node):
             if kind == "sighting":
                 self._add_sighting(data, persist=False)
             elif kind == "coverage":
-                self._add_coverage(data["id"], data["passes"], persist=False)
+                self._add_coverage(data["id"], data["passes"], persist=False, lease=data.get("lease"))
         self.rep.replay()
         # Election and takeover timers start now, not at process start (so stations
         # that finished loading at the same moment do not all time out together).
@@ -172,7 +201,7 @@ class GroundStation(Node):
                          priorities=[s.priority for s in sorted(self.sectors, key=lambda s: -s.priority)])
         for loop in (self.consensus_loop, self.heartbeat_loop, self.status_loop, self.review_loop,
                      self.known_victims_loop, self.sync_loop, self.provisional_loop, self.lease_loop,
-                     self.swap_loop, self.succession_loop):
+                     self.swap_loop, self.succession_loop, self.jam_loop):
             self.spawn(loop())
         port = self.rt.nodes[self.id].get("http_port")
         if port:
@@ -275,8 +304,19 @@ class GroundStation(Node):
                                 start=s.start, left=len(s.cells()) if r == "requeued" else 0, lost=cmd.get("lost"))
                 if op == "expire" and cmd.get("lost"):
                     alert = f"lost:{cmd['drone']}:{cmd['token']}"
-                    self.command.raise_alert(alert, "lost_aircraft", drone=cmd["drone"], sector=cmd["sector"])
+                    self.command.raise_alert(alert, "lost_aircraft", drone=cmd["drone"], sector=cmd["sector"],
+                                             during_jam=self.active_jam_alert() is not None)
                     self._emit_once(cmd, "lost_aircraft", drone=cmd["drone"], sector=cmd["sector"], alert=alert)
+        elif op == "progress" and self.pool:
+            r = self.pool.apply_progress(cmd["sector"], cmd["start"])
+            res = {"ok": True, "result": r}
+            if r != "ignored":
+                s = self.pool.sectors[cmd["sector"]]
+                self._emit_once(cmd, "late_progress_applied", drone=cmd.get("drone"), sector=cmd["sector"],
+                                token=cmd.get("token"), start=s.start,
+                                left=len(s.cells()) if r == "advanced" else 0)
+        elif op == "alert":
+            res = {"ok": self._apply_alert(cmd)}
         elif op == "new_job" and self.pool:
             ok = self.pool.apply_new(cmd["job"])
             res = {"ok": True, "created": ok}
@@ -418,7 +458,7 @@ class GroundStation(Node):
                                          "args": a.get("args", {}), "t": round(self.clock.now(), 1)})
         if op == "release_job":
             if self.pool and not self.pool.lease_valid(a["sector"], a["drone"], a["token"]):
-                return {"ok": True, "result": "stale"}
+                return await self._late_progress(a["drone"], a["sector"], a["token"], a["start"])
             return await self.replicate({"op": "release", "sector": a["sector"], "drone": a["drone"],
                                          "token": a["token"], "start": a["start"]})
         return {"ok": False, "reason": f"unknown op {op}"}
@@ -444,8 +484,7 @@ class GroundStation(Node):
             while self.provisional and self.leader_reachable():
                 op, args = self.provisional[0]
                 res = await self.call(op, args)
-                if not res.get("ok") and res.get("reason") in ("no leader reachable", "not leader",
-                                                               "not committed in time", "station starting"):
+                if not res.get("ok") and res.get("reason") in RETRY_REASONS:
                     break
                 self.provisional.pop(0)
                 self.events.emit("provisional_merged", op=op, ok=res.get("ok"), conflicts=res.get("conflicts", 0))
@@ -461,6 +500,16 @@ class GroundStation(Node):
     def confirmed_positions(self) -> list[tuple[float, float]]:
         return [(k["x"], k["y"]) for k in self.board.known_victims()]
 
+    async def _late_progress(self, drone: str, sid: int, token: int, start: int) -> dict:
+        """A release for a lease that is already closed (it expired while the drone was
+        out of contact): keep the cells it searched if nobody has the job yet."""
+        pool = self.pool
+        s = pool.sectors.get(sid) if pool else None
+        if s is None or sid not in pool.waiting or pool.lease_of(sid) is not None or start <= s.start:
+            return {"ok": True, "result": "stale"}
+        return await self.replicate({"op": "progress", "sector": sid, "drone": drone, "token": token,
+                                     "start": start})
+
     async def leader_job(self, a: dict) -> dict:
         drone = a["drone"]
         pool = self.pool
@@ -473,6 +522,10 @@ class GroundStation(Node):
             if pool.lease_valid(int(sid), drone, int(tok)):
                 await self.replicate({"op": "release", "sector": int(sid), "drone": drone, "token": int(tok),
                                       "start": int(start)})
+            else:
+                await self._late_progress(drone, int(sid), int(tok), int(start))
+        for sid in [j for j, d in self.expired_silent.items() if d == drone]:
+            del self.expired_silent[sid]  # this drone's reports are settled
         cur = pool.current(drone)
         if cur is not None:
             return {"ok": True, "sector": self._sector_view(cur)}
@@ -481,7 +534,8 @@ class GroundStation(Node):
         grace = float(self.pcfg["lease_grace_s"])
         for _ in range(3):
             s, new, reason = self.tasker.choose(pool, drone, a["x"], a["y"], battery, self.poa,
-                                                self.confirmed_positions(), exclude=self.inflight)
+                                                self.confirmed_positions(),
+                                                exclude=self.inflight | self.awaiting_report(drone))
             if s is None:
                 return {"ok": True, "sector": None, "reason": reason}
             work, home = self.tasker.sortie_s(s, a["x"], a["y"])
@@ -511,18 +565,104 @@ class GroundStation(Node):
         while True:
             await asyncio.sleep(1.0)
             if not self.rep.is_leader() or self.pool is None:
+                self.leader_since = None
                 continue
+            if self.leader_since is None:
+                self.leader_since = time.monotonic()
+            # Just took over: let drones report what they did before expiring anything.
+            in_grace = time.monotonic() - self.leader_since < self.recovery_grace
             now = self.clock.now()
-            for sid, lease in list(self.pool.leases.items()):
+            for sid, lease in ([] if in_grace else list(self.pool.leases.items())):
                 key = (sid, lease["token"])
                 if lease.get("deadline") and now > lease["deadline"] and key not in self.expiring:
                     self.expiring.add(key)
                     start = self.progress_seen.get(key, 0)
                     lost = self.fd.is_suspected(lease["drone"]) or lease["drone"] not in self.drones
+                    if lost:
+                        self.expired_silent[sid] = lease["drone"]
                     self.spawn(self._expire(key, {"op": "expire", "sector": sid, "drone": lease["drone"],
                                                   "token": lease["token"], "start": int(start), "lost": lost}))
             if icfg.get("enabled") and self.tasker.strategy != "static":
                 await self._inspect_jobs(icfg)
+
+    # -- radio jamming ------------------------------------------------------------------
+
+    def on_membership(self, node: str, state: str) -> None:
+        if self.roles.get(node) != "drone":
+            return
+        if state == "suspected":
+            self.silent_since[node] = time.monotonic()
+        else:
+            self.silent_since.pop(node, None)
+            self.recovered_at[node] = time.monotonic()
+
+    def awaiting_report(self, asking: str) -> set[int]:
+        """Jobs to hold back from `asking`: their lease ran out while another drone was
+        silent, and that drone has just been heard again. Its next job request repeats
+        what it did on them, so wait for it (one recovery grace at most)."""
+        now = time.monotonic()
+        return {sid for sid, d in self.expired_silent.items()
+                if d != asking and now - self.recovered_at.get(d, -1e9) < self.recovery_grace}
+
+    def silence_unexplained(self, drone: str) -> bool:
+        """Silent although last heard well inside radio range (where delivery is
+        certain), so distance cannot explain it. A drone that flew to the edge of
+        range and went quiet is no evidence of a jam."""
+        d = self.drones.get(drone)
+        if d is None or self.pos is None:
+            return False
+        r0, _ = self.link.range_for("drone", "groundstation")
+        return math.hypot(d["x"] - self.pos[0], d["y"] - self.pos[1]) <= r0
+
+    def silent_together(self) -> list[str]:
+        """The largest group of drones that went silent (unexplained by range) within
+        the alert window of each other."""
+        return silent_together({d: t for d, t in self.silent_since.items() if self.silence_unexplained(d)},
+                               self.jam_window)
+
+    def active_jam_alert(self) -> dict | None:
+        return next((a for a in self.command.alerts.values()
+                     if a["kind"] == "radio_jammed" and not a.get("cleared_t")), None)
+
+    def _apply_alert(self, cmd: dict) -> bool:
+        if cmd["action"] == "raise":
+            ok = self.command.raise_alert(cmd["alert"], cmd["kind"], **cmd.get("info", {}))
+            if ok:
+                self._emit_once(cmd, cmd["kind"], alert=cmd["alert"], **cmd.get("info", {}))
+            return ok
+        alert = self.command.alerts.get(cmd["alert"])
+        if alert is None or alert.get("cleared_t"):
+            return False
+        alert["cleared_t"] = cmd["t"]
+        self._emit_once(cmd, "radio_restored", alert=cmd["alert"], lasted_s=round(cmd["t"] - alert.get("raised_t", cmd["t"]), 1))
+        return True
+
+    async def jam_loop(self) -> None:
+        """Leader: raise one radio_jammed alert per jam, clear it when the radio is back.
+
+        Evidence: this station's own radio hears a jammer (raised noise floor), or at
+        least alert_min_drones drones fell silent within alert_window_real_s of each
+        other (one drone going quiet is a lost aircraft; several at once is the radio)."""
+        n = 0
+        while True:
+            await asyncio.sleep(0.5)
+            if not (self.jam_detect and self.ready and self.rep.is_leader()):
+                continue
+            now = self.clock.now()
+            noise = self.link.noise_at(self.pos, now)
+            group = self.silent_together()
+            jammed = noise or len(group) >= self.jam_min_drones
+            active = self.active_jam_alert()
+            if jammed and active is None:
+                n += 1
+                cause = "station channel jammed" if noise else f"{len(group)} drones silent together"
+                last = {d: [round(self.drones[d]["x"]), round(self.drones[d]["y"])] for d in group if d in self.drones}
+                await self.replicate({"op": "alert", "action": "raise", "kind": "radio_jammed",
+                                      "alert": f"jam:{self.id}:{self.incarnation}:{n}",
+                                      "info": {"raised_t": round(now, 1), "cause": cause, "station_jammed": noise,
+                                               "silent": group, "last_positions": last}})
+            elif active is not None and not noise and len(group) < self.jam_min_drones:
+                await self.replicate({"op": "alert", "action": "clear", "alert": active["id"], "t": round(now, 1)})
 
     async def _expire(self, key: tuple, cmd: dict) -> None:
         res = await self.replicate(cmd)
@@ -582,9 +722,7 @@ class GroundStation(Node):
         trail = self.trails.setdefault(msg.drone, collections.deque(maxlen=80))
         if not trail or abs(trail[-1][0] - msg.x) + abs(trail[-1][1] - msg.y) > 15:
             trail.append((round(msg.x), round(msg.y)))
-        if msg.sector is not None:
-            key = (msg.sector, msg.token)  # last progress heard for this lease (used if it expires)
-            self.progress_seen[key] = max(self.progress_seen.get(key, 0), msg.progress)
+        self.note_progress(msg.sector, msg.token, msg.progress)
         if msg.sector is not None and self.pool and self.rep.is_leader():
             self._check_lease(msg)
 
@@ -733,17 +871,39 @@ class GroundStation(Node):
                 await self.send(SwapGrant(drone=d, waited_s=waited), dst=d)
 
     def on_job_release(self, env: Envelope, msg: JobRelease) -> None:
-        self.spawn(self.call("release_job", {"drone": msg.drone, "sector": msg.sector, "token": msg.token,
-                                         "start": msg.start}))
+        args = {"drone": msg.drone, "sector": msg.sector, "token": msg.token, "start": msg.start}
+
+        async def run():
+            res = await self.call("release_job", args)
+            if not res.get("ok") and res.get("reason") in RETRY_REASONS:
+                # Already acknowledged to the drone, so this station must not drop it:
+                # hand it to the next leader (the drone also repeats it in its job requests).
+                self.provisional.append(("release_job", args))
+                self.events.emit("release_held", drone=msg.drone, sector=msg.sector, token=msg.token,
+                                 start=msg.start, reason=res.get("reason"))
+        self.spawn(run())
 
     # -- add-only sets: coverage and sightings ------------------------------------------
 
-    def _add_coverage(self, batch_id: str, passes: list, persist: bool = True) -> bool:
+    def note_progress(self, sector: int | None, token: int, progress: int) -> None:
+        """Last progress heard for a lease: where its job restarts if the lease expires."""
+        if sector is None:
+            return
+        key = (int(sector), int(token))
+        self.progress_seen[key] = max(self.progress_seen.get(key, 0), int(progress))
+
+    def _add_coverage(self, batch_id: str, passes: list, persist: bool = True, lease: list | None = None) -> bool:
         if batch_id in self.coverage_batches or self.grid is None:
             return False
         self.coverage_batches[batch_id] = passes
+        if lease and lease[0] is not None:
+            self.coverage_lease[batch_id] = list(lease)
+            self.note_progress(*lease)
         if persist:
-            self.store.item("coverage", {"id": batch_id, "passes": passes})
+            item = {"id": batch_id, "passes": passes}
+            if batch_id in self.coverage_lease:
+                item["lease"] = self.coverage_lease[batch_id]
+            self.store.item("coverage", item)
         for i, j, mode in passes:
             cell = (int(i), int(j))
             pod = self.table[self.terrain[cell[1]][cell[0]]]["pod"]
@@ -755,7 +915,8 @@ class GroundStation(Node):
         return True
 
     def on_coverage(self, env: Envelope, msg: Coverage) -> None:
-        self._add_coverage(env.msg_id, msg.passes)
+        lease = [msg.sector, msg.token, msg.progress] if msg.sector is not None else None
+        self._add_coverage(env.msg_id, msg.passes, lease=lease)
 
     def sigma_at(self, i: int, j: int) -> float:
         if self.terrain is None:
@@ -798,13 +959,14 @@ class GroundStation(Node):
     async def on_sync_digest(self, env: Envelope, msg: SyncDigest) -> None:
         theirs_s, theirs_c = set(msg.sightings), set(msg.coverage)
         s = [self.board.sightings[k] for k in self.board.sightings if k not in theirs_s][:SYNC_BATCH]
-        c = [{"id": k, "passes": v} for k, v in self.coverage_batches.items() if k not in theirs_c][:SYNC_BATCH]
+        c = [{"id": k, "passes": v, "lease": self.coverage_lease.get(k)}
+             for k, v in self.coverage_batches.items() if k not in theirs_c][:SYNC_BATCH]
         if s or c:
             await self.send(SyncItems(sightings=s, coverage=c), dst=env.src)
 
     def on_sync_items(self, env: Envelope, msg: SyncItems) -> None:
         added = sum(1 for rec in msg.sightings if self._add_sighting(rec) is not None)
-        added += sum(1 for b in msg.coverage if self._add_coverage(b["id"], b["passes"]))
+        added += sum(1 for b in msg.coverage if self._add_coverage(b["id"], b["passes"], lease=b.get("lease")))
         if added:
             self.counters["synced_items"] += added
 

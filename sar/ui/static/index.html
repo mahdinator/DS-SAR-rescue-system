@@ -476,9 +476,14 @@ function renderCommand() {
   const o = cm.offer;
   $("offer").innerHTML = o ? `<div class="card" style="background:#2a210b;border-color:#5b4510">${o.kind === "succession" ? `${esc(o.absent)} is not responding. ` : ""}Command offered to <b>${esc(o.to)}</b>${o.by !== "system" ? " by " + esc(o.by) : ""}.
       ${o.to === mine ? `<div class="row" style="margin-top:8px"><button class="confirm small" onclick="command('accept')">Accept command</button><button class="small" onclick="command('decline')">Decline</button></div>` : ""}</div>` : "";
+  const alertText = a => a.kind === "lost_aircraft"
+      ? `Lost aircraft: <b>${esc(a.drone)}</b> (job ${a.sector})${a.during_jam ? " <span class=\"muted\">during a radio jam</span>" : ""}`
+      : a.kind === "radio_jammed"
+      ? `Radio jammed at ${Math.round(a.raised_t / 60)} min: ${esc(a.cause)}${a.cleared_t != null ? ` <span class="muted">(cleared at ${Math.round(a.cleared_t / 60)} min)</span>` : ""}`
+      : esc(a.kind);
   const unacked = cm.alerts.filter(a => !a.acked_by);
   $("alertCount").hidden = !unacked.length; $("alertCount").textContent = unacked.length;
-  $("alerts").innerHTML = cm.alerts.slice().reverse().map(a => `<div><span>${a.kind === "lost_aircraft" ? `Lost aircraft: <b>${esc(a.drone)}</b> (job ${a.sector})` : esc(a.kind)}</span>
+  $("alerts").innerHTML = cm.alerts.slice().reverse().map(a => `<div><span>${alertText(a)}</span>
       ${a.acked_by ? `<span class="muted">acknowledged by ${esc(a.acked_by)}</span>` : `<button class="small reject" onclick="command('ack',{alert:'${esc(a.id)}'})">Acknowledge</button>`}</div>`).join("") || `<div class="muted">None.</div>`;
   $("conflicts").innerHTML = (cm.conflicts || []).map(c => `<div><span>Object <b>${esc(c)}</b> was confirmed and rejected</span><span>
       <button class="small confirm" onclick="command('resolve',{cluster:'${esc(c)}',decision:'confirmed'})">Confirm</button>

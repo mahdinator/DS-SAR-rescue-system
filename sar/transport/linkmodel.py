@@ -5,7 +5,9 @@ model before passing it up. No central process routes traffic.
 
 Channels:
   radio  - drone <-> drone, drone <-> ground station: range, loss, latency, faults
-  ground - ground station <-> ground station / operator: low latency, faults only
+  ground - ground station <-> ground station / operator: low latency, faults only;
+           also drone <-> ground station while the drone is landed at base and
+           plugged in (the dock link): a radio jam cannot block a cable
   none   - drone <-> operator (operators have no radio): never delivered
 """
 from __future__ import annotations
@@ -55,6 +57,19 @@ class LinkModel:
         self.jitter_s = float(r["jitter_ms"]) / 1000
         self.bytes_per_s = float(r["bytes_per_ms"]) * 1000
         self.ground_latency_s = float(scenario["ground"]["latency_ms"]) / 1000
+        jam = scenario.get("jam") or {}
+        self.dock_link = bool(jam.get("dock_link", False))
+        self.dock_radius_m = float(jam.get("dock_radius_m", 5.0))
+        self.base = (float(scenario["base"]["x"]), float(scenario["base"]["y"]))
+
+    def docked(self, role: str | None, pos) -> bool:
+        """A drone on the ground at base (where it is plugged in)."""
+        return (self.dock_link and role == "drone" and pos is not None
+                and math.hypot(pos[0] - self.base[0], pos[1] - self.base[1]) <= self.dock_radius_m)
+
+    def noise_at(self, pos, t: float) -> bool:
+        """The channel noise a radio at `pos` measures (see FaultSchedule.jammed_at)."""
+        return self.faults.jammed_at(pos, t)
 
     def range_for(self, a_role: str, b_role: str) -> tuple[float, float]:
         """A ground station's bigger antenna helps both directions: use the larger range."""
@@ -73,6 +88,9 @@ class LinkModel:
         channel = channel_for(hop_role, rx_role, env.kind)
         if channel is None:
             return LinkDecision(False, "no_channel")
+        if channel == "radio" and {hop_role, rx_role} == {"drone", "groundstation"} and (
+                self.docked(hop_role, env.pos) or self.docked(rx_role, rx_pos)):
+            channel = "ground"  # docked drone: cable to the command post
         blocked = self.faults.blocks(hop, rx_id, t, channel, env.pos, rx_pos)
         if blocked:
             return LinkDecision(False, blocked, channel=channel)

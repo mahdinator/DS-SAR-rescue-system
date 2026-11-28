@@ -41,3 +41,19 @@ class TimeoutFailureDetector:
 
     def is_suspected(self, node: str) -> bool:
         return node in self.suspected
+
+
+def silent_together(silent_since: dict[str, float], window_s: float) -> list[str]:
+    """The largest group of nodes that fell silent within `window_s` of each other.
+
+    One node going quiet is a node problem (crash, lost aircraft); several at the
+    same moment point at their shared medium (the radio: a jammer)."""
+    ts = sorted((t, n) for n, t in silent_since.items())
+    best: list[str] = []
+    lo = 0
+    for hi in range(len(ts)):
+        while ts[hi][0] - ts[lo][0] > window_s:
+            lo += 1
+        if hi - lo + 1 > len(best):
+            best = [n for _, n in ts[lo:hi + 1]]
+    return best

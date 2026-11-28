@@ -47,6 +47,19 @@ next to what the station believes, an event feed and live metrics. From it you c
 Live faults reach the nodes over a control channel and go into the same rulebook as scripted faults.
 Child processes never outlive the launcher, even if it is killed. Use `--no-control` to skip the dashboard.
 
+## Station outages and radio jamming
+
+```powershell
+.venv\Scripts\python -m sar.launcher.run scenarios/stations_down.yaml   # every station down 15-30 min
+.venv\Scripts\python -m sar.launcher.run scenarios/jam_full.yaml        # whole map jammed from 15 min, for good
+.venv\Scripts\python -m sar.launcher.run scenarios/jam_temp.yaml        # whole map jammed 15-30 min
+```
+
+Drones detect a jam (noise on their channel, no station heard), fly home and, landed at
+base, are plugged in (dock link) to upload and get their next job, so the mission goes on
+without any radio. Stations raise one radio-jammed alert. Switch the contingency off to
+compare: `--set jam.detect=false --set jam.dock_link=false`.
+
 ## Review sightings in the browser
 
 ```powershell
@@ -96,3 +109,4 @@ Detailed status, decisions made while building, and measured results: [docs/STAT
 7. Chain of command: roles, handover with acceptance, succession, priority zones, alerts, audit. **Done.**
    Operator UI redesign (per-station ops screen). **Done.**
 8. Experiment runner, tables and charts (`python -m sar.tools.experiments`; findings in [docs/RESULTS.md](docs/RESULTS.md)). **Done.**
+9. Recovery after every station crashes (no searched work lost) and the radio-jamming contingency (detection, dock link, upload trips, alert). **Done.**

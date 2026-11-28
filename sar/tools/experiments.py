@@ -113,6 +113,29 @@ EXPERIMENTS: dict[str, dict] = {
         "headline": ["swap_wait_s_max", "minutes_with_no_drone_searching"],
         "curve": True,
     },
+    "jam": {
+        "title": "A jammer over the whole area that never stops",
+        "question": "Can the mission go on with no radio at all, and what does each part of the contingency add?",
+        "scenario": "scenarios/jam_full.yaml",
+        "variants": {"no contingency": {"jam.detect": False, "jam.dock_link": False},
+                     "dock link only": {"jam.detect": False, "jam.dock_link": True},
+                     "detect + dock link": {"jam.detect": True, "jam.dock_link": True}},
+        "metrics": ["victims_confirmed", "coverage_pct", "drone_minutes_searching", "minutes_with_no_drone_searching",
+                    "sightings_lost_in_transit", "lost_aircraft", "radio_jammed_alerts", "progress_lost_cells"],
+        "headline": ["victims_confirmed", "drone_minutes_searching", "lost_aircraft"],
+        "curve": True,
+    },
+    "jam_report": {
+        "title": "Jammed: finish the job, or break off to report?",
+        "question": "How long should a jammed drone hold a sighting before it stops searching to deliver it?",
+        "scenario": "scenarios/jam_full.yaml",
+        "variants": {"finish the job": {"jam.report_within_s": None},
+                     "break off after 10 min": {"jam.report_within_s": 600},
+                     "break off after 2 min": {"jam.report_within_s": 120}},
+        "metrics": ["delivery_delay_s_median", "delivery_delay_s_p95", "jam_breakoffs", "drone_minutes_searching",
+                    "victims_detected", "victims_confirmed"],
+        "headline": ["delivery_delay_s_p95", "drone_minutes_searching", "victims_confirmed"],
+    },
 }
 
 LABELS = {
@@ -131,6 +154,8 @@ LABELS = {
     "research_jobs": "Re-search jobs", "swap_wait_s_max": "Longest swap wait (s)", "swap_queue_peak": "Most drones queued",
     "minutes_with_no_drone_searching": "Minutes with no drone searching",
     "drone_minutes_searching": "Drone-minutes searching",
+    "lost_aircraft": "Lost-aircraft alerts", "radio_jammed_alerts": "Radio-jammed alerts",
+    "progress_lost_cells": "Searched cells thrown away", "jam_breakoffs": "Jobs broken off to report",
 }
 
 # Light-surface categorical slots 1-3 (validated together for any pairing; see the charts' README).
@@ -332,10 +357,13 @@ def report(names: list[str]) -> None:
              "world server's event log. Per-run data: `<experiment>/runs.csv`; the runs themselves: "
              "`<experiment>/runs/`.", ""]
     for exp in EXPERIMENTS:
-        if not (OUT / exp / "runs").exists():
-            continue
-        rows = collect(exp)
+        rows = collect(exp) if (OUT / exp / "runs").exists() else []
         if not rows:
+            # Raw runs not on this machine (they are not committed): keep the published tables.
+            old = OUT / exp / "summary.md"
+            if old.exists():
+                text = old.read_text(encoding="utf-8")
+                parts.append(text.replace("](chart.png)", f"]({exp}/chart.png)").replace("](curve.png)", f"]({exp}/curve.png)"))
             continue
         parts.append(write_tables(exp, rows))
         charts(exp, rows)

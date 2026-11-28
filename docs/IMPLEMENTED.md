@@ -26,6 +26,10 @@ decisions: [STATUS.md](STATUS.md).
 - Duplicate suppression by message id; restart-safe ids.
 - Failure detector (timeouts) and a link-loss failsafe: keep searching, fly toward base
   when work runs out.
+- Jamming: drones and stations detect it (noise on their own channel, several drones
+  silent at once); the commander gets one radio-jammed alert. Jammed drones fly home to
+  upload, break off a job to deliver a sighting held too long, and when landed at base
+  are plugged in (dock link), so a mission continues even with no radio at all.
 
 ## Ground stations (replicated)
 
@@ -37,6 +41,9 @@ decisions: [STATUS.md](STATUS.md).
 - Provisional verdicts when no leader is reachable, merged later; discarded entries
   re-submitted.
 - State saved to disk and recovered after a restart; consistency checkpoints.
+- Recovery after every station has crashed: job progress is stored with coverage, a new
+  leader waits a grace period before expiring leases, and late reports still count, so
+  work done during the outage is not searched again.
 
 ## Sightings and review
 
@@ -74,4 +81,4 @@ decisions: [STATUS.md](STATUS.md).
   command; each station shows its own view.
 - Run report scored against ground truth; experiment runner (variants x seeds, in
   parallel) producing tables and charts.
-- 81 automated tests, including a simulated-network consensus test suite.
+- 93 automated tests, including a simulated-network consensus test suite.

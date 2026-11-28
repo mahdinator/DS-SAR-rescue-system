@@ -56,5 +56,22 @@ class Outbox:
                 out.append(e.env)
         return out
 
+    def expedite(self, now: float) -> int:
+        """A good link just appeared (e.g. the drone was plugged in at base): send
+        everything now instead of waiting out the back-off. Returns how many are due."""
+        for e in self.entries.values():
+            e.next_try = now
+            e.backoff = self.retry_s
+        return len(self.entries)
+
+    def count(self, kind: str) -> int:
+        return sum(1 for e in self.entries.values() if e.env.kind == kind)
+
+    def oldest_body_value(self, kind: str, key: str) -> float | None:
+        """Smallest body[key] among queued messages of one kind (e.g. the observation
+        time of the oldest sighting still waiting for an ack)."""
+        vals = [e.env.body[key] for e in self.entries.values() if e.env.kind == kind and key in e.env.body]
+        return min(vals) if vals else None
+
     def __len__(self) -> int:
         return len(self.entries)

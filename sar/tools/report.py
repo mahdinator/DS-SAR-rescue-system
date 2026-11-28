@@ -185,6 +185,48 @@ def planning_metrics(events: list[dict], n_victims: int) -> dict:
     return out
 
 
+def progress_lost_cells(events: list[dict]) -> int:
+    """Searched cells thrown away: a drone gave back or lost a job at cell P, but the
+    job was next handed out from an earlier cell S, so cells S..P are searched again.
+    The drone's true position on the job comes from its own bingo/break-off event."""
+    true_at: dict[int, tuple[int, int]] = {}  # job -> (token, next cell the drone really reached)
+    lost = 0
+    for e in sorted(events, key=lambda e: e.get("t", 0)):
+        if e["ev"] in ("bingo", "jam_breakoff") and e.get("sector") is not None:
+            true_at[e["sector"]] = (e.get("token") or 0, e.get("next_cell") or 0)
+        elif e["ev"] == "sector_assigned" and e.get("sector") in true_at:
+            token, reached = true_at[e["sector"]]
+            if (e.get("token") or 0) > token:  # a later lease (replayed old assignments are skipped)
+                lost += max(0, reached - (e.get("start") or 0))
+                del true_at[e["sector"]]
+    return lost
+
+
+def jam_metrics(events: list[dict]) -> dict:
+    """Radio-denial contingency: detection, trips home to upload, uploads at the dock."""
+    c = {k: 0 for k in ("jam_detections", "jam_returns", "jam_breakoffs", "dock_uploads", "messages_uploaded_at_dock",
+                        "radio_jammed_alerts", "late_progress_applied", "releases_held_for_leader")}
+    for e in events:
+        ev = e["ev"]
+        if ev == "jam_detected":
+            c["jam_detections"] += 1
+        elif ev == "jam_return":
+            c["jam_returns"] += 1
+        elif ev == "jam_breakoff":
+            c["jam_breakoffs"] += 1
+        elif ev == "dock_upload":
+            c["dock_uploads"] += 1
+            c["messages_uploaded_at_dock"] += e.get("messages", 0)
+        elif ev == "radio_jammed":
+            c["radio_jammed_alerts"] += 1
+        elif ev == "late_progress_applied":
+            c["late_progress_applied"] += 1
+        elif ev == "release_held":
+            c["releases_held_for_leader"] += 1
+    c["progress_lost_cells"] = progress_lost_cells(events)
+    return c
+
+
 def command_metrics(events: list[dict]) -> dict:
     """Chain of command: what was done, what was refused, how fast alerts were handled."""
     applied = [e for e in events if e["ev"] == "command_applied"]
@@ -383,6 +425,7 @@ def compute(events: list[dict]) -> dict:
         **review,
         **planning_metrics(events, n),
         **command_metrics(events),
+        **jam_metrics(events),
         **network,
         **replication_metrics(events),
     }

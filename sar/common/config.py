@@ -81,6 +81,9 @@ DEFAULTS: dict = {
         "fill": 0.9,  # sortie planner: fraction of the battery budget a job from base may use
         "strategy": None,
         "lease_grace_s": 60.0,  # lease deadline = assignment + battery left + this
+        # A new leader expires no lease for this long (real s); None = failure-detector
+        # timeout + 2 job-request retries, so drones can reconnect and report first.
+        "recovery_grace_real_s": None,
         "min_search_s": 180.0,  # a job is offered if the battery allows at least this much searching on it
         "research": {"max_passes": 4, "stop_frac": 0.1},
         "boost": {"factor": 0.5, "radius_m": 80.0},  # near confirmed victims
@@ -103,6 +106,26 @@ DEFAULTS: dict = {
         "relay_margin_m": 10.0,
     },
     "ground": {"latency_ms": 2.0},
+    # Radio denial (jamming) contingency.
+    #   dock_link: a drone landed at base is plugged in (cable, crew laptop), so it talks
+    #     to the stations over the ground network: it uploads everything it holds and
+    #     gets its next job even when no radio works at all.
+    #   detect: drones read the noise on their channel (a jammer raises it); stations do
+    #     the same and watch for drones falling silent together.
+    #   A drone that detects a jam (noise high, no station heard) and has no job flies
+    #     straight home to upload instead of hovering and asking. While searching jammed,
+    #     it breaks off to upload if it holds a sighting older than report_within_s
+    #     (mission s; None = finish the job first).
+    #   Stations raise one radio_jammed alert when their own channel is jammed or at least
+    #     alert_min_drones drones fall silent within alert_window_real_s of each other.
+    "jam": {
+        "dock_link": True,
+        "dock_radius_m": 5.0,
+        "detect": True,
+        "report_within_s": 600.0,
+        "alert_min_drones": 2,
+        "alert_window_real_s": 3.0,
+    },
     "messaging": {
         "reliable": True,  # False = no acks or retries (for comparison runs)
         "retry_real_s": 1.0,

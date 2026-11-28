@@ -554,6 +554,8 @@ const METRIC_LABELS = [["victims_confirmed", "Victims confirmed"], ["victims_det
   ["queue_wait_s_median", "Queue wait, median (mission s)"], ["sectors_done", "Sectors done"], ["minutes_to_50pct_detected", "Half the victims detected (min)"],
   ["research_jobs", "Re-search jobs"], ["bingo_returns", "Early returns (battery)"], ["leases_expired", "Leases expired"],
   ["lost_aircraft", "Lost aircraft"], ["swap_wait_s_max", "Longest swap wait (s)"],
+  ["jam_detections", "Jams detected by drones"], ["dock_uploads", "Uploads at the dock"], ["radio_jammed_alerts", "Radio-jammed alerts"],
+  ["progress_lost_cells", "Searched cells thrown away"],
   ["minutes_with_no_drone_searching", "Minutes with no drone searching"], ["coverage_pct", "Coverage (station's view) %"], ["errors_logged", "Errors logged"]];
 function renderMetrics() {
   const m = S.metrics || {};
