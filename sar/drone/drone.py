@@ -8,6 +8,16 @@ Link-loss failsafe (step 2): a drone that loses its station keeps searching its
 job (sightings wait in the outbox). If it needs new work and every station is
 suspected, it flies toward base until one answers.
 
+Radio denial (jamming) contingency:
+  - the drone classifies its link: ok, jammed (no station heard and its own radio
+    measures a raised noise floor), cut_off (no station and no other drone heard,
+    quiet channel), or no_station (other drones heard: stations down or far away).
+  - jammed or cut off with no job: it flies straight home instead of hovering
+    while it asks; landed at base it is plugged in (dock link, a cable that no
+    jam blocks), uploads everything it holds and gets its next job that way.
+  - jammed while searching: it keeps searching, but breaks off (giving the rest of
+    the job back, like bingo) to upload a sighting held longer than report_within_s.
+
 Replicated stations (step 4): the drone talks to the leader with the highest
 epoch it has heard (any station accepts sightings), re-addresses queued messages
 when the leader changes, and ignores assignments from an older epoch.
@@ -24,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 
 from ..common.grid import Grid
 from ..common.messages import (
@@ -37,6 +48,8 @@ from ..groundstation.planner import lawnmower
 from ..world.client import WorldClient
 
 TICK_REAL_S = 0.05  # real seconds between movement updates
+UPLOAD_WAIT_REAL_S = 5.0  # how long a docked drone watches its outbox drain (for the event log)
+DENIED = ("jammed", "cut_off")
 
 
 class Bingo(Exception):
@@ -93,6 +106,14 @@ class Drone(Node):
         self.suppress = bool(self.scenario["known_victims"]["suppress"])
         self.signature_threshold = float(self.scenario["dedup"]["signature_threshold"])
 
+        jam = self.scenario["jam"]
+        self.jam_detect = bool(jam["detect"])
+        self.report_within = None if jam.get("report_within_s") is None else float(jam["report_within_s"])
+        self.radio = "ok"  # last classified link state (see radio_state)
+        self.radio_since = 0.0
+        self.turn_back = ""  # why the last job was cut short: battery | lease | report
+        self.was_docked = True
+
         self.on(Assignment, self.on_assignment)
         self.on(NoJob, self.on_no_job)
         self.on(Revoke, self.on_revoke)
@@ -116,6 +137,67 @@ class Drone(Node):
 
     def station_lost(self) -> bool:
         return all(self.fd.is_suspected(s) for s in self.stations)
+
+    # -- radio denial ----------------------------------------------------------------
+
+    def docked(self) -> bool:
+        return self.link.docked("drone", self.pos)
+
+    def peers_heard(self) -> bool:
+        """Has any other drone got a packet through to me recently?"""
+        now = time.monotonic()
+        return any(self.roles.get(n) == "drone" and n != self.id and now - t <= self.fd.timeout_s
+                   for n, t in self.heard_at.items())
+
+    def radio_state(self) -> str:
+        """ok | jammed | cut_off | no_station (see the module docstring)."""
+        if not self.station_lost():
+            return "ok"
+        if self.link.noise_at(self.pos, self.clock.now()):
+            return "jammed"
+        return "no_station" if self.peers_heard() else "cut_off"
+
+    def radio_denied(self) -> bool:
+        """Only the contingency acts on this; with detection off the drone behaves as before."""
+        return self.jam_detect and self.radio_state() in DENIED
+
+    def must_report(self) -> bool:
+        """Jammed while searching and holding a sighting nobody has seen for too long."""
+        if self.report_within is None or not self.radio_denied():
+            return False
+        oldest = self.outbox.oldest_body_value("sighting", "t")
+        return oldest is not None and self.clock.now() - oldest >= self.report_within
+
+    async def radio_loop(self) -> None:
+        """Watch the link (events on every change) and upload when plugged in at base."""
+        while True:
+            await asyncio.sleep(0.25)
+            if self.jam_detect:
+                state = self.radio_state()
+                if state != self.radio:
+                    now = self.clock.now()
+                    self.events.emit("radio_state", state=state, prev=self.radio,
+                                     prev_s=round(now - self.radio_since, 1), x=round(self.x), y=round(self.y),
+                                     outbox=len(self.outbox), sightings_held=self.outbox.count("sighting"),
+                                     drone_state=self.state)
+                    if state == "jammed":
+                        self.events.emit("jam_detected", x=round(self.x), y=round(self.y), drone_state=self.state,
+                                         sector=self.sector)
+                    self.radio, self.radio_since = state, now
+            docked = self.docked()
+            if docked and not self.was_docked and len(self.outbox):
+                self.spawn(self.dock_upload())
+            self.was_docked = docked
+
+    async def dock_upload(self) -> None:
+        """Plugged in at base: send everything held now, not at the next back-off retry."""
+        kinds = {k: self.outbox.count(k) for k in ("sighting", "coverage", "sector_done", "job_release")}
+        n = self.outbox.expedite(time.monotonic())
+        t0 = time.monotonic()
+        while len(self.outbox) and time.monotonic() - t0 < UPLOAD_WAIT_REAL_S:
+            await asyncio.sleep(0.1)
+        self.events.emit("dock_upload", messages=n, **kinds, left=len(self.outbox),
+                         real_s=round(time.monotonic() - t0, 2))
 
     def on_known_victims(self, env: Envelope, msg: KnownVictims) -> None:
         self.known = msg.victims
@@ -154,14 +236,31 @@ class Drone(Node):
     def battery_left(self) -> float:
         return round(self.battery, 1) if self.battery_on else -1.0
 
-    async def request_job(self) -> Assignment | NoJob:
+    def needs_swap(self) -> bool:
+        return self.battery_on and self.at_base() and self.battery < self.endurance - 1
+
+    async def request_job(self) -> Assignment | NoJob | None:
         """Ask until the station answers. The request is idempotent, so retries are safe.
 
         Failsafe: if the station is suspected (out of range or down), fly toward
         base while asking, and stop as soon as an answer arrives."""
         seeking: asyncio.Task | None = None
+        landed = False
         try:
             while True:
+                if seeking is not None and seeking.done() and self.at_base() and not landed:
+                    landed = True
+                    self.state = "idle"
+                    self.events.emit("landed", battery=self.battery_left(), via="failsafe")
+                    if self.needs_swap():
+                        return None  # swap first (the mission loop does it), then ask again
+                if seeking is None and not self.at_base() and self.radio_denied():
+                    # Jammed or cut off: no answer can come, so don't hover asking. Fly home
+                    # (stations and the dock link are there) and keep asking on the way.
+                    self.state = "return_upload"
+                    self.events.emit("jam_return", reason="no_job", radio=self.radio_state(),
+                                     x=round(self.x), y=round(self.y), outbox=len(self.outbox))
+                    seeking = self.spawn(self.fly_to(*self.base, mode="transit", bingo=False))
                 self._job_future = asyncio.get_running_loop().create_future()
                 await self.send(JobRequest(drone=self.id, x=round(self.x, 1), y=round(self.y, 1),
                                            done=list(self.done_sectors), released=list(self.released),
@@ -247,9 +346,16 @@ class Drone(Node):
         so the station can safely give the work away at the deadline."""
         home = self.time_home() + self.reserve
         if self.battery_on and self.battery <= home:
+            self.turn_back = "battery"
             return True
         job = self.job
-        return bool(job and job.deadline) and self.clock.now() + home >= job.deadline - self.lease_margin
+        if job and job.deadline and self.clock.now() + home >= job.deadline - self.lease_margin:
+            self.turn_back = "lease"
+            return True
+        if job and self.must_report():
+            self.turn_back = "report"
+            return True
+        return False
 
     def on_swap_grant(self, env: Envelope, msg: SwapGrant) -> None:
         if msg.drone == self.id and self._swap_future and not self._swap_future.done():
@@ -278,6 +384,21 @@ class Drone(Node):
         self.battery = self.endurance
         self.state = "idle"
         await self.send(SwapDone(drone=self.id), dst=self.gs)
+
+    async def return_to_upload(self) -> None:
+        """Broke off a job to deliver what it holds: fly home, but stop as soon as the
+        radio carries it (if the jam does not cover base, that happens on the way)."""
+        self.state = "return_upload"
+        self.sector_rect = None
+        task = self.spawn(self.fly_to(*self.base, mode="transit", bingo=False))
+        while not task.done():
+            if self.radio_state() == "ok" and not self.outbox.count("sighting"):
+                task.cancel()
+                self.events.emit("upload_by_radio", x=round(self.x), y=round(self.y))
+                return
+            await asyncio.sleep(0.1)
+        self.state = "idle"
+        self.events.emit("landed", battery=self.battery_left(), via="upload")
 
     async def go_home(self) -> None:
         if self.at_base():
@@ -344,7 +465,10 @@ class Drone(Node):
             await asyncio.sleep(self.coverage_period)
             if self.coverage_buffer and not self.down:
                 passes, self.coverage_buffer = self.coverage_buffer, []
-                await self.send(Coverage(drone=self.id, passes=passes), dst=self.gs)
+                job = self.job
+                await self.send(Coverage(drone=self.id, passes=passes, sector=job.sector if job else None,
+                                         token=job.token if job else 0, progress=self.progress if job else 0),
+                                dst=self.gs)
 
     # -- mission ---------------------------------------------------------------
 
@@ -352,6 +476,7 @@ class Drone(Node):
         self.spawn(self.telemetry_loop())
         self.spawn(self.coverage_loop())
         self.spawn(self.battery_loop())
+        self.spawn(self.radio_loop())
         self.spawn(self.mission())
 
     async def fly_job(self, job: Assignment) -> str:
@@ -392,6 +517,8 @@ class Drone(Node):
             if self.battery_on and self.at_base() and self.battery < self.endurance - 1:
                 await self.swap_battery()
             reply = await self.request_job()
+            if reply is None:
+                continue  # landed by the failsafe: swap the battery first
             if isinstance(reply, NoJob):
                 # rtb: nothing fits what is left in the battery; wait/done: no work right now.
                 if not self.at_base():
@@ -420,15 +547,24 @@ class Drone(Node):
                 await self.send(SectorDone(drone=self.id, sector=job.sector, token=job.token), dst=self.gs)
             elif result == "bingo":
                 self.released.append([job.sector, job.token, self.progress])
-                self.events.emit("bingo", sector=job.sector, token=job.token, next_cell=self.progress,
-                                 battery=self.battery_left(), home_s=round(self.time_home(), 1))
+                if self.turn_back == "report":
+                    self.events.emit("jam_breakoff", sector=job.sector, token=job.token, next_cell=self.progress,
+                                     battery=self.battery_left(), sightings_held=self.outbox.count("sighting"),
+                                     oldest_s=round(self.clock.now() - (self.outbox.oldest_body_value("sighting", "t")
+                                                                         or self.clock.now()), 1))
+                else:
+                    self.events.emit("bingo", sector=job.sector, token=job.token, next_cell=self.progress,
+                                     battery=self.battery_left(), home_s=round(self.time_home(), 1),
+                                     reason=self.turn_back)
                 await self.send(JobRelease(drone=self.id, sector=job.sector, token=job.token, start=self.progress),
                                 dst=self.gs)
             self.job = None
             self.sector = None
             self.sector_rect = None
             self.progress = 0
-            if result == "bingo":
+            if result == "bingo" and self.turn_back == "report":
+                await self.return_to_upload()
+            elif result == "bingo":
                 await self.go_home()
 
 

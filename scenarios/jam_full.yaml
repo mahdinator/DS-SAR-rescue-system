@@ -1,0 +1,49 @@
+# A jammer covers the whole map, base included, from 15 min to the end: no radio
+# link anywhere, ever again.
+# Same fleet and world as step 5, without its faults.
+#
+# Contingency (on by default): drones detect the jam (noise on their channel and no
+# station heard), finish or break off their job and fly home; landed at base they are
+# plugged in (dock link), upload everything they hold and get their next job over the
+# cable. The leader raises one radio_jammed alert instead of lost-aircraft alerts.
+#
+# Without the contingency, for comparison:
+#   python -m sar.launcher.run scenarios/jam_full.yaml --name off --set jam.detect=false --set jam.dock_link=false
+name: jam_full
+seed: 42
+duration_s: 200      # real seconds
+speedup: 25          # about 83 mission minutes
+
+world:
+  width_cells: 50
+  height_cells: 50
+  cell_m: 20
+  victims: 25
+  decoys: 30
+
+base: {x: 500, y: 10}
+
+drones:
+  count: 4
+  cruise_mps: 12
+  search_mps: 6
+  battery: {enabled: true, endurance_s: 1200, reserve_s: 120, swap_s: 120}
+
+ground_stations:
+  count: 3
+
+operators:
+  - {id: bot-1, kind: bot, station: gs-1, accuracy: 0.95, delay_s: 30, match_sigmas: 2.5}
+  - {id: bot-2, kind: bot, station: gs-2, accuracy: 0.95, delay_s: 30, match_sigmas: 2.5}
+
+planner:
+  kind: sortie
+  strategy: greedy
+  max_cells: 200
+  research: {max_passes: 4, stop_frac: 0.1}
+  boost: {factor: 0.5, radius_m: 80}
+  inspect: {enabled: true}
+
+# Mission seconds.
+faults:
+  - {t: 900, jam: {x: 500, y: 500, radius_m: 1500}}

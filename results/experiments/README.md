@@ -126,3 +126,41 @@ Scenario `scenarios/step6.yaml`, seeds 42, 43, 44, 45, 46, 47, 48, 49, 50, 51. M
 ![Battery swaps: everyone at once vs staggered launch](launch/chart.png)
 
 ![Victims found over time](launch/curve.png)
+
+## A jammer over the whole area that never stops
+
+**Question.** Can the mission go on with no radio at all, and what does each part of the contingency add?
+
+Scenario `scenarios/jam_full.yaml`, seeds 42, 43, 44, 45, 46. Mean over seeds, range in brackets.
+
+| Measure | no contingency | dock link only | detect + dock link |
+|---|---|---|---|
+| Victims confirmed | 6.6 (4.0-11.0) | 17.2 (14.0-20.0) | 17.6 (15.0-21.0) |
+| Coverage (%) | 36.1 (31.5-43.9) | 99 (94-100) | 100 |
+| Drone-minutes searching | 54.4 (43.0-60.1) | 211 (202-217) | 193 (190-198) |
+| Minutes with no drone searching | 65.1 (63.9-65.9) | 2.9 (0.0-4.2) | 2.4 (0.0-4.6) |
+| Sightings never delivered | 6.6 (1.0-13.0) | 7.6 (0.0-14.0) | 6.2 (2.0-12.0) |
+| Lost-aircraft alerts | 3.6 (3.0-4.0) | 0.0 | 0.0 |
+| Radio-jammed alerts | 0.0 | 0.0 | 1.0 |
+| Searched cells thrown away | 0.0 | 0.0 | 0.0 |
+
+![A jammer over the whole area that never stops](jam/chart.png)
+
+![Victims found over time](jam/curve.png)
+
+## Jammed: finish the job, or break off to report?
+
+**Question.** How long should a jammed drone hold a sighting before it stops searching to deliver it?
+
+Scenario `scenarios/jam_full.yaml`, seeds 42, 43, 44, 45, 46. Mean over seeds, range in brackets.
+
+| Measure | finish the job | break off after 10 min | break off after 2 min |
+|---|---|---|---|
+| Delivery delay, median (s) | 174 (144-241) | 183 (137-253) | 103 (58-148) |
+| Delivery delay, 95th pct (s) | 459 (455-469) | 473 (454-507) | 247 (212-306) |
+| Jobs broken off to report | 0.0 | 0.4 (0.0-2.0) | 18.4 (17.0-20.0) |
+| Drone-minutes searching | 192 (186-198) | 191 (184-194) | 140 (135-144) |
+| Victims detected | 19.2 (17.0-23.0) | 19.2 (17.0-23.0) | 17.4 (13.0-22.0) |
+| Victims confirmed | 18.2 (17.0-21.0) | 17.6 (15.0-21.0) | 16.0 (11.0-21.0) |
+
+![Jammed: finish the job, or break off to report?](jam_report/chart.png)

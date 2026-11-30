@@ -83,6 +83,7 @@ class Node:
         self.fd = TimeoutFailureDetector(float(self.scenario["failure_detector"]["timeout_real_s"]))
         self.seen = SeenSet()  # subclasses must not reuse this name
         self.link_counts: dict[str, Counter] = defaultdict(Counter)
+        self.heard_at: dict[str, float] = {}  # transmitter -> last time a packet from it got through (real)
         self.counters = Counter()
         self.dup_kinds = Counter()
 
@@ -148,6 +149,7 @@ class Node:
             return
         if self.roles.get(env.src) in self.watch_roles:
             self.fd.heard(env.src)
+        self.heard_at[env.hop or env.src] = time.monotonic()
         first = self.seen.add(env.msg_id)
         if not first:
             self.counters["duplicates"] += 1

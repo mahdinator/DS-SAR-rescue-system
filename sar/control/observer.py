@@ -161,6 +161,28 @@ class Observer:
                                   f"in the pool", "warn")
         elif ev == "lost_aircraft":
             self._say(e, "tasks", f"LOST AIRCRAFT: {e['drone']} silent past its battery limit", "bad")
+        elif ev == "jam_detected":
+            self._say(e, "membership", f"{node} detects jamming (noise on its channel, no station heard)", "bad")
+        elif ev == "radio_state" and e.get("prev") == "jammed" and e.get("state") == "ok":
+            self._say(e, "membership", f"{node} radio back after {e.get('prev_s', 0):.0f} s jammed", "good")
+        elif ev == "jam_return":
+            self._say(e, "tasks", f"{node} jammed with no job: flying home to upload ({e.get('outbox', 0)} messages held)",
+                      "warn")
+        elif ev == "jam_breakoff":
+            self._say(e, "tasks", f"{node} breaks off sector {e['sector']} at cell {e['next_cell']} to deliver "
+                                  f"{e.get('sightings_held', 0)} sighting(s) held {e.get('oldest_s', 0):.0f} s", "warn")
+        elif ev == "dock_upload":
+            self._say(e, "tasks", f"{node} plugged in at base: uploaded {e['messages']} messages "
+                                  f"({e.get('sighting', 0)} sightings) in {e['real_s']:.1f} s", "good")
+        elif ev == "upload_by_radio":
+            self._say(e, "tasks", f"{node} radio back on the way home: delivered by radio", "good")
+        elif ev == "radio_jammed":
+            self._say(e, "command", f"ALERT radio jammed: {e.get('cause')}", "bad")
+        elif ev == "radio_restored":
+            self._say(e, "command", f"Radio restored (jam alert cleared after {e.get('lasted_s', 0):.0f} s)", "good")
+        elif ev == "late_progress_applied":
+            self._say(e, "tasks", f"Late report from {e.get('drone')}: sector {e['sector']} continues from cell "
+                                  f"{e['start']} ({e['left']} cells left)", "good")
         elif ev == "lease_revoked":
             self._say(e, "tasks", f"{node} revoked {e['drone']}'s old lease on sector {e['sector']}: {e['why']}", "warn")
         elif ev == "completion_stale":
@@ -247,7 +269,8 @@ class Observer:
                 "false_confirmations", "real_victims_rejected", "sightings_lost_in_transit", "delivery_delay_s_median",
                 "delivery_delay_s_p95", "retransmissions", "packets_relayed", "queue_wait_s_median", "coverage_pct",
                 "sectors_done", "errors_logged", "minutes_to_50pct_detected", "research_jobs", "bingo_returns",
-                "leases_expired", "lost_aircraft", "swap_wait_s_max", "minutes_with_no_drone_searching")
+                "leases_expired", "lost_aircraft", "swap_wait_s_max", "minutes_with_no_drone_searching",
+                "jam_detections", "dock_uploads", "radio_jammed_alerts", "progress_lost_cells")
         return {
             "drones": self.drones,
             "stations": self.stations,

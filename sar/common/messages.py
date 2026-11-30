@@ -244,10 +244,17 @@ class Revoke:
 
 @message("coverage")
 class Coverage:
-    """Cells a drone has passed over: [[i, j, mode], ...]."""
+    """Cells a drone has passed over: [[i, j, mode], ...].
+
+    Also carries the job being flown and how far along its path the drone is.
+    Coverage is stored on disk and spread between stations, so this progress
+    survives a restart of every station (telemetry, which also carries it, does not)."""
 
     drone: str
     passes: list
+    sector: int | None = None
+    token: int = 0
+    progress: int = 0
 
 
 @message("sighting")

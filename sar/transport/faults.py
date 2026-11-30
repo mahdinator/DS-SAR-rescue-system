@@ -107,5 +107,13 @@ class FaultSchedule:
                 return "jam"
         return None
 
+    def jammed_at(self, pos, t: float) -> bool:
+        """Noise reading at a position: is a jammer drowning the channel here?
+
+        A real radio reports this as a raised noise floor (energy on the channel but
+        nothing it can decode). It is a measurement at the node's own position only:
+        a node outside a jam that cannot reach someone inside it hears silence, not noise."""
+        return any(f.kind == "jam" and f.active(t) and _inside(f.zone, pos) for f in self.faults)
+
     def kills(self) -> list[tuple[float, str]]:
         return [(f.start, f.nodes[0]) for f in self.static if f.kind == "kill"]

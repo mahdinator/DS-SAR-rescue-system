@@ -142,6 +142,25 @@ class SectorPool:
         self.waiting.add(sector_id)
         return "requeued"
 
+    def apply_progress(self, sector_id: int, start: int) -> str:
+        """Late progress: a drone reports cells it searched on a job after its lease
+        closed (expired while the drone was out of contact). Accepted only while
+        nobody holds the job, like a late completion. The restart point only moves
+        forward, so a stale or repeated report cannot undo anything.
+        Returns "advanced", "done" or "ignored"."""
+        s = self.sectors.get(sector_id)
+        if s is None or sector_id not in self.waiting or sector_id in self.leases:
+            return "ignored"
+        start = min(int(start), len(s.path()))
+        if start <= s.start:
+            return "ignored"
+        s.start = start
+        if s.start >= len(s.path()):
+            self.waiting.discard(sector_id)
+            self.done.add(sector_id)
+            return "done"
+        return "advanced"
+
     def apply_cancel(self, sector_id: int) -> bool:
         """Drop a waiting job that is no longer worth doing (an inspect job whose
         cluster was decided meanwhile)."""

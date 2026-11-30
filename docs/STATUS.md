@@ -1,9 +1,9 @@
 # Build status and decisions (handoff notes)
 
-Living notes for whoever continues the build. The full design is the architecture
-document: https://claude.ai/artifact/Xc5THQ6wpjuKpPTRhBFirK . This file records what
-is built, what was decided while building (some of it differs from or adds to the
-document), measured results, and what comes next.
+Living notes for whoever continues the build. The components, what each is built with
+and its caveats are in COMPONENTS.docx. This file records what is built, what was decided
+while building (some of it differs from or adds to the original design), measured
+results, and what comes next.
 
 ## How to work with it
 
@@ -36,8 +36,9 @@ leader offers command to the bot ic-2 (acting commander).
 | 7 | Chain of command: roster and roles, permissions checked at apply time, handover with acceptance, succession to an acting IC when the IC is silent, priority zones, lost-aircraft alerts and acknowledgement, conflict settling, audit trail; commander bot | `step7.yaml` |
 | UI | Dark theme for both pages. Operator UI per station (each station's own view): map with terrain or remaining-probability layer, jobs, drone trails, zones; tabs Review (with closer look), Drones (battery, job progress, lease), Stations (replication, peers, jobs, swap queue), Command (IC, offers with accept/decline, alerts, disputed verdicts, zones, handover, audit trail) | `demo.yaml` |
 | 6 | Battery drain in the air, bingo (way home + reserve), swap queue at base (one at a time, first come first served), naive vs staggered launch, leftover work first | `step6.yaml` |
+| 9 | Lost-progress fix: job progress stored with coverage (survives every station restarting), recovery grace for a new leader, late progress accepted, releases held for the next leader. Radio-denial contingency: jam detection on drones (noise + silence) and stations (radio_jammed alert), fly home to upload, dock link at base, break off a job to report old sightings | `stations_down.yaml`, `jam_full.yaml`, `jam_temp.yaml` |
 
-Tests: 81 passing (`tests/`), including a simulated-network consensus suite and a 60-schedule Raft fuzz (run ad hoc).
+Tests: 93 passing (`tests/`), including a simulated-network consensus suite and a 60-schedule Raft fuzz (run ad hoc).
 
 ## Decisions made while building (beyond or different from the document)
 
@@ -97,6 +98,48 @@ Tests: 81 passing (`tests/`), including a simulated-network consensus suite and 
 - With no roster, anyone may take command actions (the UI works in old scenarios).
 - UI people send presence every 2 s; the station re-broadcasts it, so the leader can judge the IC's absence wherever the IC's terminal is.
 
+**Recovery and radio denial (step 9)**
+- Bug found by killing every station at once (15 min) and restarting them (30 min): the
+  new leader expired leases whose deadline had passed during the outage and put the jobs
+  back at cell 0, so ~170 cells searched before the crash were searched again. Causes:
+  last progress lived in memory only; the leader expired leases at once; a late release
+  was refused (lease no longer valid) or, arriving before any leader existed, acked and
+  dropped. The same loss happened in a 15-minute full jam (78 cells).
+- Fixes: (1) `Coverage` carries (job, token, progress); coverage is stored on disk and
+  spread by anti-entropy, so progress survives a restart of every station. (2) A new
+  leader expires no lease for a recovery grace (failure-detector timeout + 2 job-request
+  retries, ~7 s real), like an NFS lock server after a restart. (3) Late progress: a
+  report for a closed lease still moves the job's restart point forward while nobody
+  holds the job (it only ever moves forward, so a stale report cannot undo anything);
+  for a few seconds after a drone that lost a lease is heard again, the leader does not
+  hand that job to another drone, so the original drone's report wins the race.
+  (4) A release that arrives with no leader is queued as provisional work, because the
+  station has already acked it. Measured by `progress_lost_cells` in the report.
+- Radio denial. Drones classify their link: ok / jammed (no station heard and their own
+  radio measures a raised noise floor) / cut_off (no station, no other drone, quiet
+  channel) / no_station (other drones heard). The noise reading is the emulator's honest
+  stand-in for RSSI: a node only measures its own position, so a drone outside a jam
+  that cannot reach someone inside hears silence, not noise.
+- Dock link: a drone landed at base is plugged in (cable / crew laptop) and talks to the
+  stations over the ground network, which a jam cannot block (an isolation fault still
+  does). On docking it sends its whole outbox at once instead of waiting out the back-off.
+  This turns "no radio at all" into "the mission goes on one sortie at a time".
+- Jammed or cut off with no job: fly straight home (no hovering while asking). Jammed
+  while searching: keep searching, but break off (giving the rest back, like bingo) to
+  upload a sighting held longer than `jam.report_within_s` (default 10 min).
+  Contingency off = `--set jam.detect=false --set jam.dock_link=false`.
+- Stations: the leader raises one `radio_jammed` alert (replicated, like lost aircraft)
+  when its own channel is jammed or at least 2 drones fall silent within 3 s of each
+  other while last heard well inside radio range (drones flying out of range together
+  are not a jam), and clears it when the radio is back. Because a live drone now docks
+  and closes its lease before the deadline, a lease that still expires during a jam is
+  real evidence of a lost aircraft; the alert says it happened during a jam.
+- Failsafe landing now swaps the battery before the next job (it used to fly the next
+  job on what was left).
+- The dock link is on by default. Results in `results/experiments` for experiments 1-6
+  were measured before it existed; at base the radio was already near perfect (stations
+  within 60 m), so only the radio-loss experiment could move slightly.
+
 ## Measured so far (single runs, seed 42; step 8 will add seeds)
 
 - Step 2 (faults): without acks 15/47 sightings never arrived and the station's coverage view was 67%; with acks 2/42 lost, worst delay 13 mission minutes.
@@ -105,6 +148,15 @@ Tests: 81 passing (`tests/`), including a simulated-network consensus suite and 
 - Step 5 (4 drones, 3 stations, drone-3 killed mid-search at 6.7 min, drone-2 isolated 7 min): greedy POA x POD tasking found 16/25 victims, half of them by 58 min; the old fixed grid (`--set planner.kind=grid --set planner.strategy=static`) found 13, half by 73 min, but covered more ground (97% vs 90%): re-search of likely areas versus covering everything once. The dead drone's lease expired at its battery deadline, 65 unsearched cells went back to the pool, `lost_aircraft` raised; no other lease expired, 0 revokes, replicas consistent.
 - Step 7: the scripted story ran as planned: zone at 10 min (the next three jobs went into or next to it), handover offered at 25 min and accepted at 26, ic-1's later zone refused at apply, ic-2 killed at 40 min, command offered to ic-1 and accepted as acting IC at 43. Lost-aircraft alert acknowledged 38 s after it was raised. 0 errors, replicas consistent.
 - Step 6 (5 drones, 4-min swaps): naive launch: swap queue peaked at 4, longest wait 15 min, 5.1 min with no drone searching. Staggered: longest wait 2 min, queue peak 1, never without a searching drone. Victims found similar on one seed (17 vs 18).
+
+- Step 9 (5 seeds, `jam` and `jam_report` experiments): permanent full jam from 15 min:
+  no contingency 6.6 victims confirmed, 36% coverage, 3.6 false lost-aircraft alerts;
+  dock link only 17.2, 99%, 0; detect + dock link 17.6, 100%, 0, one radio-jammed alert.
+  Detection searched 18 fewer drone-minutes than the dock link alone because drones come
+  home sooner and every landing is a battery swap (next improvement: swap only when
+  needed). Breaking off after 2 min halves report delay (p95 459 to 247 s) but costs a
+  quarter of search time. All stations down 15-30 min: 169 searched cells thrown away
+  before the fix, 0 after.
 
 **Experiments (step 8)**
 - `python -m sar.tools.experiments` runs 6 experiments x variants x seeds (10 seeds = 150 runs, about 35 min with --parallel 8) at clock x50, into `results/experiments/` (runs.csv, summary.md, charts). Findings and trade-offs: [docs/RESULTS.md](RESULTS.md).
