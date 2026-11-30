@@ -97,7 +97,7 @@ cluster someone else holds.
 
 ## Build status
 
-Detailed status, decisions made while building, and measured results: [docs/STATUS.md](docs/STATUS.md). Short feature list: [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md). Experiment findings: [docs/RESULTS.md](docs/RESULTS.md).
+Detailed status, decisions made while building, and measured results: [docs/STATUS.md](docs/STATUS.md). Short feature list: [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md). Each component, what it is built with and its caveats: [docs/COMPONENTS.md](docs/COMPONENTS.md). Experiment findings: [docs/RESULTS.md](docs/RESULTS.md).
 
 1. Minimum loop: world, drones, one ground station, bot operator, static sectors, logging. **Done.**
 2. Radio emulator, relay, failure detector, outbox. **Done.**
