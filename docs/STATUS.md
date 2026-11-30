@@ -1,9 +1,9 @@
 # Build status and decisions (handoff notes)
 
-Living notes for whoever continues the build. The full design is the architecture
-document: https://claude.ai/artifact/Xc5THQ6wpjuKpPTRhBFirK . This file records what
-is built, what was decided while building (some of it differs from or adds to the
-document), measured results, and what comes next.
+Living notes for whoever continues the build. The components, what each is built with
+and its caveats are in COMPONENTS.docx. This file records what is built, what was decided
+while building (some of it differs from or adds to the original design), measured
+results, and what comes next.
 
 ## How to work with it
 

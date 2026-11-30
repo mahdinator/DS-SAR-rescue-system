@@ -4,7 +4,7 @@ A distributed system in Python that coordinates a fleet of search-and-rescue dro
 with a human confirming every victim sighting. Every drone, ground station and service
 is a separate process; only the environment (terrain, victims, camera, radio) is simulated.
 
-Architecture document: https://claude.ai/artifact/Xc5THQ6wpjuKpPTRhBFirK
+Components, what each is built with and its caveats: [docs/COMPONENTS.docx](docs/COMPONENTS.docx) (Word).
 
 ## Setup
 
@@ -97,7 +97,7 @@ cluster someone else holds.
 
 ## Build status
 
-Detailed status, decisions made while building, and measured results: [docs/STATUS.md](docs/STATUS.md). Short feature list: [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md). Each component, what it is built with and its caveats: [docs/COMPONENTS.md](docs/COMPONENTS.md). Experiment findings: [docs/RESULTS.md](docs/RESULTS.md).
+Detailed status, decisions made while building, and measured results: [docs/STATUS.md](docs/STATUS.md). Short feature list: [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md). Each component, what it is built with and its caveats: [docs/COMPONENTS.docx](docs/COMPONENTS.docx). Experiment findings: [docs/RESULTS.md](docs/RESULTS.md).
 
 1. Minimum loop: world, drones, one ground station, bot operator, static sectors, logging. **Done.**
 2. Radio emulator, relay, failure detector, outbox. **Done.**
