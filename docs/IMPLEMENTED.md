@@ -36,6 +36,8 @@ decisions: [STATUS.md](STATUS.md).
 - Raft or primary-backup (selectable): one replicated log for assignments, completions,
   verdicts and command decisions; any station accepts requests and forwards them to the
   leader.
+- Raft pre-vote and leader stickiness: a station that only lost its link to the leader
+  cannot depose it.
 - Sightings and coverage spread between stations by anti-entropy (available during
   partitions).
 - Provisional verdicts when no leader is reachable, merged later; discarded entries
@@ -57,8 +59,8 @@ decisions: [STATUS.md](STATUS.md).
 ## Planning and battery
 
 - Sortie-sized search jobs (each fits one battery), leased to drones with fencing tokens
-  and battery-based deadlines; jobs of lost drones come back automatically, with a
-  lost-aircraft alert.
+  and battery-based deadlines (optionally capped by the job's length); jobs of lost
+  drones come back automatically, with a lost-aircraft alert.
 - Tasking by probability of finding someone (POA x POD) with re-search; strategies
   greedy, sweep first and fixed grid; boost near confirmed victims; "closer look" jobs.
 - Battery drain, return when the battery reaches the way home plus a reserve, unfinished
@@ -81,4 +83,6 @@ decisions: [STATUS.md](STATUS.md).
   command; each station shows its own view.
 - Run report scored against ground truth; experiment runner (variants x seeds, in
   parallel) producing tables and charts.
-- 93 automated tests, including a simulated-network consensus test suite.
+- Every process measures its own load (messages, CPU, event-loop lag), so the fleet-size
+  experiment can tell whether the computers keep up.
+- 99 automated tests, including a simulated-network consensus test suite.

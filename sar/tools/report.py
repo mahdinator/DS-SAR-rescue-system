@@ -9,6 +9,7 @@ false alarm). Sightings and clusters are mapped back to those objects.
 from __future__ import annotations
 
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -40,6 +41,59 @@ def _is_decoy(truth) -> bool:
 def _pct(values: list[float], p: float):
     values = sorted(values)
     return round(values[min(len(values) - 1, int(p * len(values)))], 1) if values else None
+
+
+def load_metrics(events: list[dict]) -> dict:
+    """Does the system keep up? Message rates, CPU and event-loop lag per kind of node.
+
+    From the periodic node_stats events (cumulative counters, plus each period's worst lag).
+    Rates and CPU are measured over the second half of the mission, when every process is up
+    and every drone flying (start-up costs and late starters do not distort them); they are
+    per real second, because the network runs in real time at any clock speed.
+    """
+    stats = [e for e in events if e["ev"] == "node_stats" and "uptime_real_s" in e]
+    if not stats:
+        return {}
+    end_t = max(e["t"] for e in events)
+    mid_t = end_t / 2
+    first_half: dict[str, dict] = {}  # last sample before the midpoint
+    last: dict[str, dict] = {}
+    lag_max: dict[str, list[float]] = {}
+    for e in stats:
+        n = e["node"]
+        if n in last and e["uptime_real_s"] < last[n]["uptime_real_s"]:
+            first_half.pop(n, None)  # restarted: counters start again
+        if e["t"] <= mid_t:
+            first_half[n] = e
+        last[n] = e
+        if e["t"] >= 0:
+            lag_max.setdefault(n, []).append(e.get("lag_ms_max", 0.0))
+
+    def kind(n: str) -> str:
+        return "station" if n.startswith("gs-") else "drone" if n.startswith("drone-") else "other"
+
+    def rate(n: str, key: str) -> float:
+        a, b = first_half.get(n), last[n]
+        if a is None or b["uptime_real_s"] <= a["uptime_real_s"]:
+            return b.get(key, 0) / b["uptime_real_s"] if b["uptime_real_s"] > 0 else 0.0
+        return (b.get(key, 0) - a.get(key, 0)) / (b["uptime_real_s"] - a["uptime_real_s"])
+
+    out: dict = {}
+    for k in ("station", "drone"):
+        nodes = [n for n in last if kind(n) == k]
+        if not nodes:
+            continue
+        out[f"{k}_msgs_in_per_s"] = round(statistics.fmean(rate(n, "wire_in") for n in nodes), 1)
+        out[f"{k}_kb_in_per_s"] = round(statistics.fmean(rate(n, "wire_in_bytes") for n in nodes) / 1000, 1)
+        out[f"{k}_cpu_pct"] = round(100 * statistics.fmean(rate(n, "cpu_s") for n in nodes), 1)
+        lags = [x for n in nodes for x in lag_max.get(n, [])]
+        out[f"{k}_loop_lag_ms_p95"] = _pct(lags, 0.95)
+        out[f"{k}_loop_lag_ms_max"] = round(max(lags), 1) if lags else None
+    starts = [e["t"] for e in events if e["ev"] == "node_started" and not e.get("incarnation")]
+    out["last_process_started_mission_s"] = round(max(starts)) if starts else None
+    out["msgs_sent_per_s_all_nodes"] = round(sum(rate(n, "wire_out") for n in last), 1)
+    out["cpu_cores_used_all_nodes"] = round(sum(rate(n, "cpu_s") for n in last), 2)
+    return out
 
 
 def replication_metrics(events: list[dict]) -> dict:
@@ -96,6 +150,7 @@ def replication_metrics(events: list[dict]) -> dict:
         "consensus": next((l["consensus"]["kind"] for l in last.values() if l.get("consensus")), None),
         "stations": len(stations),
         "leader_elections": changes,
+        "highest_term": max((e.get("term", 0) for e in events if e["ev"] == "consensus_role"), default=0),
         "mission_s_without_leader": round(none_s, 1),
         "longest_gap_without_leader_s": round(max(gaps), 1) if gaps else 0.0,
         "mission_s_with_two_leaders": round(multi_s, 1),
@@ -170,6 +225,31 @@ def planning_metrics(events: list[dict], n_victims: int) -> dict:
         elif ev in ("node_killed", "node_crashed"):
             states.pop(e.get("target", e.get("node")), None)
     times = sorted(first_detect.values())
+
+    # Leases of lost drones: how long their job waited. Expiries of drones still alive are false.
+    killed: dict[str, float] = {}
+    expired: list[tuple[float, str, int]] = []
+    assigned: list[tuple[float, int]] = []
+    for e in events:
+        if e["ev"] in ("node_killed", "node_crashed") and e.get("target", "").startswith("drone-"):
+            killed.setdefault(e["target"], e["t"])
+        elif e["ev"] == "lease_expired":
+            expired.append((e["t"], e["drone"], e["sector"]))
+        elif e["ev"] == "sector_assigned":
+            assigned.append((e["t"], e.get("sector")))
+    waits, back = [], []
+    false_expiries = 0
+    for t, drone, sector in expired:
+        if drone in killed and killed[drone] <= t:
+            waits.append(t - killed[drone])
+            nxt = [ta for ta, s in assigned if s == sector and ta >= t]
+            if nxt:
+                back.append(min(nxt) - killed[drone])
+        else:
+            false_expiries += 1
+    c["lost_job_wait_s"] = round(statistics.fmean(waits), 1) if waits else None
+    c["lost_job_reassigned_after_s"] = round(statistics.fmean(back), 1) if back else None
+    c["leases_expired_while_alive"] = false_expiries
 
     def detected_by(frac):
         k = int(round(frac * n_victims + 0.4999))
@@ -428,6 +508,7 @@ def compute(events: list[dict]) -> dict:
         **jam_metrics(events),
         **network,
         **replication_metrics(events),
+        **load_metrics(events),
     }
 
 

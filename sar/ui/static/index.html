@@ -522,6 +522,13 @@ function connect() {
 legend();
 fetch("/api/map").then(r => r.json()).then(m => { map = m; draw(); });
 connect();
+// Deep links for demos: ?tab=drones|stations|command opens that tab; ?claim=1 claims the next object.
+{
+  const q = new URLSearchParams(location.search);
+  const tab = document.querySelector(`.tabs button[data-tab="${q.get("tab")}"]`);
+  if (tab) tab.click();
+  if (q.get("claim") === "1" && me()) setTimeout(claim, 1500);
+}
 </script>
 </body>
 </html>

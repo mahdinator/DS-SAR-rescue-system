@@ -4,7 +4,12 @@ A distributed system in Python that coordinates a fleet of search-and-rescue dro
 with a human confirming every victim sighting. Every drone, ground station and service
 is a separate process; only the environment (terrain, victims, camera, radio) is simulated.
 
-Components, what each is built with and its caveats: [docs/COMPONENTS.docx](docs/COMPONENTS.docx) (Word).
+Documents:
+
+- [docs/RESULTS.md](docs/RESULTS.md): every experiment, its numbers and what they mean
+- [docs/SETTINGS.md](docs/SETTINGS.md): every component, its settings and the scenarios that exercise it
+- [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md): short feature list
+- [docs/STATUS.md](docs/STATUS.md): build notes and decisions made while building
 
 ## Setup
 
@@ -70,11 +75,32 @@ Open http://127.0.0.1:8080/ , type your name, then **Claim next (N)**, look at t
 and **Confirm (C)** or **Reject (R)**. A bot analyst works the same queue; nobody is offered a
 cluster someone else holds.
 
+## Experiments
+
+Each design decision is tested as an A/B comparison over several maps (seeds): 12
+experiments, 290 missions. Results: [results/experiments/README.md](results/experiments/README.md)
+(tables and charts) and [docs/RESULTS.md](docs/RESULTS.md) (what they mean).
+
+```powershell
+.venv\Scripts\python -m sar.tools.experiments messaging radio_loss dedup replication prevote tasking tasking_large launch lease_cap --seeds 10 --parallel 8
+.venv\Scripts\python -m sar.tools.experiments jam jam_report fleet --seeds 5 --parallel 2
+.venv\Scripts\python -m sar.tools.experiments --report-only
+```
+
+The raw runs (event logs, ~300 MB) are not committed; finished runs are reused, so a
+second call only runs what is missing. Each mission is seeded (map, victims and every
+random roll), but it runs as separate processes in real time, so a rerun gives slightly
+different numbers: compare means and ranges over the seeds, not single values. Some
+older results (messaging, radio_loss, dedup, tasking, launch) were measured before the
+jam contingency and Raft pre-vote existed; see [docs/RESULTS.md](docs/RESULTS.md).
+
 ## Tests
 
 ```powershell
 .venv\Scripts\python -m pytest
 ```
+
+99 tests, including a simulated-network consensus suite.
 
 ## Layout
 
@@ -93,11 +119,11 @@ cluster someone else holds.
 | `sar/control` | Control center: process control, live faults, observer dashboard (served by the launcher) |
 | `sar/logger` | Event collector |
 | `sar/launcher` | Starts and stops every process of a scenario |
-| `sar/tools` | Run report |
+| `sar/tools` | Run report (scored against ground truth) and experiment runner |
 
 ## Build status
 
-Detailed status, decisions made while building, and measured results: [docs/STATUS.md](docs/STATUS.md). Short feature list: [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md). Each component, what it is built with and its caveats: [docs/COMPONENTS.docx](docs/COMPONENTS.docx). Experiment findings: [docs/RESULTS.md](docs/RESULTS.md).
+Detailed status, decisions made while building, and measured results: [docs/STATUS.md](docs/STATUS.md). Short feature list: [docs/IMPLEMENTED.md](docs/IMPLEMENTED.md). Each component and its settings: [docs/SETTINGS.md](docs/SETTINGS.md). Experiment findings: [docs/RESULTS.md](docs/RESULTS.md).
 
 1. Minimum loop: world, drones, one ground station, bot operator, static sectors, logging. **Done.**
 2. Radio emulator, relay, failure detector, outbox. **Done.**
@@ -110,3 +136,4 @@ Detailed status, decisions made while building, and measured results: [docs/STAT
    Operator UI redesign (per-station ops screen). **Done.**
 8. Experiment runner, tables and charts (`python -m sar.tools.experiments`; findings in [docs/RESULTS.md](docs/RESULTS.md)). **Done.**
 9. Recovery after every station crashes (no searched work lost) and the radio-jamming contingency (detection, dock link, upload trips, alert). **Done.**
+10. Raft pre-vote and leader stickiness (on by default), optional lease cap by job length, per-process load measurements (messages, CPU, event-loop lag) and the prevote, lease_cap and fleet experiments. **Done.**

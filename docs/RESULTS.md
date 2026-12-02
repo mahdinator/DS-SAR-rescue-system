@@ -1,23 +1,33 @@
 # Experiment results and what they mean
 
-Nine experiments, each a design decision tested as an A/B comparison: same scenario,
-one setting changed, ten seeds (42-51) for experiments 1-6 and five (42-46) for 7-8
-(each seed is a different map, different victim positions and different random rolls). Every number is measured against ground truth
-from the event log. Full tables, per-run data and charts:
+Twelve experiments, each a design decision tested as an A/B comparison: same scenario,
+one setting changed, ten seeds (42-51), five (42-46) for jam, jam_report and fleet
+(each seed is a different map, different victim positions and different random rolls),
+290 missions in all. Every number is measured against ground truth from the event log.
+Full tables, per-run data and charts:
 [results/experiments/README.md](../results/experiments/README.md).
 
-Reproduce (180 runs at clock x50; 8-12 at a time on a 16-core laptop showed no timing
-effects, about 30 minutes; finished runs are reused, so adding seeds only runs the new ones):
+Reproduce (clock x50, fleet x25; 8-12 missions at a time on a 16-core laptop showed no
+timing effects; finished runs are reused, so adding seeds only runs the new ones):
 
 ```powershell
-.venv\Scripts\python -m sar.tools.experiments --seeds 10 --parallel 8
-.venv\Scripts\python -m sar.tools.experiments tasking --seeds 10 --parallel 8
+.venv\Scripts\python -m sar.tools.experiments messaging radio_loss dedup replication prevote tasking tasking_large launch lease_cap --seeds 10 --parallel 8
+.venv\Scripts\python -m sar.tools.experiments jam jam_report fleet --seeds 5 --parallel 2
 ```
 
-Numbers are the mean over the 10 seeds. Where the spread between seeds is larger than
+Numbers are the mean over the seeds. Where the spread between seeds is larger than
 the difference between variants, it says so. Running 8 missions at once did not disturb
 the timing: in every 3-station scenario without station faults, each run had exactly
 one election and no time without a leader.
+
+**Repeatability.** A seed fixes the map, the victims and every random roll, but each
+mission runs as separate processes on a real-time clock, so a rerun of the same seed
+gives slightly different numbers (one mission rerun twice: coverage 89.2% and 91.6%
+against 88.9% stored; delivery-delay 95th percentile, which hangs on a few late
+sightings, moved most). The conclusions rest on means and ranges over the seeds.
+Experiments 1, 2, 3, 5 and 6 were measured before the jam contingency, the lost-progress
+fix and Raft pre-vote were added; their scenarios have no station faults and no jam, so the
+conclusions hold, but a rerun on today's code would move the numbers slightly.
 
 ---
 
@@ -86,13 +96,14 @@ near a rejected object comes back for a recheck instead of being silently droppe
 Same fault script: a station cut off for 6 minutes, a station crashing and restarting,
 the link between two stations breaking.
 
-| | Raft (3 stations) | primary-backup (2) |
-|---|---|---|
-| Time with two leaders | 12 s | **580 s** |
-| Time without a leader | 24 s | 29 s |
-| Committed decisions overwritten | **0** | **17** |
-| Replicas disagreeing at the end | 0 | 0 |
-| Commit latency | 30 ms | 30 ms |
+| | Raft (3 stations) | primary-backup (2) | primary-backup (3) |
+|---|---|---|---|
+| Time with two leaders | 12 s | **580 s** | **444 s** |
+| Time without a leader | 24 s | 29 s | 118 s (0-462) |
+| Committed decisions overwritten | **0** | **17** | **19** |
+| Verdict conflicts | 0 | 0.3 | 4.8 |
+| Replicas disagreeing at the end | 0 | 0 | 0 |
+| Commit latency | 30 ms | 30 ms | 31 ms |
 
 **Finding.** Primary-backup has a split brain of nearly 10 minutes in every seed: when
 the two stations cannot hear each other, each acts as primary, and 17 decisions that had
@@ -107,6 +118,17 @@ leader, during elections: it chooses consistency over availability. Primary-back
 not more available in this script (about 29 s while the restarted station takes over)
 and is inconsistent under partition. Same commit latency: the safety costs nothing in
 normal operation, only a third station.
+
+**Does a third station fix primary-backup? No.** With three stations, primary-backup still
+had two primaries for about 7 minutes per mission and overwrote 19 committed decisions,
+with more verdict conflicts (4.8) and, on some maps, long stretches with no primary at all
+(up to almost 8 minutes). The extra machine does not help because primary-backup never
+asks a majority: a backup that stops hearing the primary takes over on its own, and a
+primary that can reach nobody keeps committing alone. Raft's safety comes from the
+majority rule, not from the number of machines. Primary-backup is the common, simpler
+design (one main station and a standby, often switched by hand); it handles a crash
+well, and its weakness is a broken link between stations that both keep running, which
+is exactly what this fault script contains.
 
 ## 5. Where to search next (tasking)
 
@@ -133,15 +155,20 @@ be searched in time, as in a real disaster.
 
 | | greedy (POA x POD) | sweep first | fixed grid |
 |---|---|---|---|
-| Victims detected (of 56) | 19.3 | **20.5** | 15.8 |
-| Victims confirmed | 16.4 | **17.1** | 12.8 |
-| Coverage | 46% | 48% | 43% |
+| Victims detected (of 56) | 21.2 | **21.7** | 16.1 |
+| Victims confirmed | 17.7 | **18.4** | 12.6 |
+| Coverage | 50% | 51% | 43% |
 
 Seed by seed, both probability-driven strategies found more people than the grid in
-9 of 10 seeds (fewer in 1). Sweep first found as many as or more than greedy in every seed.
+9 of 10 seeds (fewer in 1).
+
+*Measurement note.* The first version of this experiment ran 12 missions at once, which
+overloaded the machine: in 24 of 30 runs the stations started 4-5 mission minutes late. Those
+runs were discarded and rerun; the runner now staggers start-ups, retries any run whose
+stations start late, and refuses to count one. The numbers above are from clean runs.
 
 **Finding (strong).** When the area is bigger than the flight time, searching the
-likely, easy-to-search places first finds **22-30% more people** (+3.5 to +4.7), and the
+likely, easy-to-search places first finds **about a third more people** (+5.1 to +5.6), and the
 gap grows the longer the mission runs (curve). This is the situation real teams face,
 and the main argument for POA x POD tasking.
 
@@ -229,6 +256,53 @@ about 8 minutes anyway.
 ground rescuers wants the short limit; a team still trying to find anyone wants the
 long one. The default is 10 minutes, a safety net that rarely costs search time.
 
+## 4b. Raft with pre-vote and leader stickiness (prevote)
+
+Same fault script as experiment 4 (a station cut off for 6 minutes, a station killed and
+restarted, the link between two stations cut), Raft with three stations, ten seeds.
+
+| | standard Raft | pre-vote + stickiness |
+|---|---|---|
+| Highest term reached | 6.7 (up to 12) | **2.2** |
+| Elections | 2.9 | 2.0 |
+| Time without a leader (mission s) | 27 | 53 |
+| Committed decisions overwritten | 0 | 0 |
+| Victims confirmed | 17.4 | 17.7 |
+
+**What the extensions do.** With standard Raft, a station that only lost its link to the
+leader keeps timing out and raising the term; each higher term forces the leader to step
+down and be re-elected. With pre-vote it first asks whether it could win, and with
+stickiness the others refuse while they still hear a working leader, so it cannot disrupt
+anything. The term stayed at 1 in four of ten missions (it never did with standard Raft).
+
+**Trade-off.** Genuine failovers get slower. Pre-vote adds a round of messages before every
+real election, and stickiness makes stations wait out the election timeout after the last
+heartbeat. At clock x50 the extra 27 mission seconds are about half a real second per
+mission. Safety is identical (no decision lost either way). The extensions buy stability
+under a flaky link at the price of a slightly slower takeover when a leader really dies;
+we keep them on because a flaky link between command-post computers is the more common case.
+
+A cut-off station that cannot become leader also cannot forward to the leader, so its
+operators' verdicts are kept provisionally (0.4 per mission) until the link returns.
+
+## 4c. Lease length: battery only, or capped by the job (lease_cap)
+
+`step5.yaml`: 4 drones, 3 stations, drone-3 killed at minute 7, drone-2 out of contact
+for 7 minutes from minute 40. Ten seeds. The cap makes a lease last
+min(battery left, factor x (job + flight home)).
+
+| | battery only | cap 2 x job | cap 1.5 x job |
+|---|---|---|---|
+| Lost drone's job waited (mission s) | 1059 | 1039 | **867** |
+| Leases expired from a live drone | **0.2** | 0.4 | 0.5 |
+| Victims detected | **17.0** | 15.8 | 14.1 |
+| Coverage (%) | **93.7** | 90.5 | 81.1 |
+
+**What it shows.** A tighter lease frees a crashed drone's job about 3 minutes sooner,
+but it also takes jobs from drones that are still flying (out of contact, or slower than
+planned), and their work is then searched twice. Coverage and victims found fall.
+**Decision.** Keep the battery deadline (cap off): it is never wrong about a live drone.
+
 ## 9. All stations down, and the lost-progress bug it revealed
 
 Every station crashed at minute 15 and restarted at minute 30 (`stations_down.yaml`).
@@ -242,6 +316,64 @@ job), the same runs throw away 0 cells and jobs restart where their drones stopp
 (cells 80 and 90 instead of 0). Single runs, seed 42; the report's `progress_lost_cells`
 measures it in every run.
 
+## 10. Fleet size: more drones, and does the system keep up? (fleet)
+
+The 1.5 km map of experiment 5b (56 victims), no scripted faults, staggered launch,
+2 / 4 / 8 / 12 drones, 3 stations, 2 bot analysts (30 s per review). Five seeds (42-46),
+clock x25, two missions at a time. Every process now reports its own load: messages
+received, CPU, and how late its event loop wakes up (if a station falls behind, every
+message waits that long). Rates are per real second over the second half of the
+mission. Every process started before the mission clock (checked in every run).
+
+| | 2 drones | 4 drones | 8 drones | 12 drones |
+|---|---|---|---|---|
+| Victims detected (of 56) | 16.4 | 27.4 | 39.8 | 45.6 |
+| Victims confirmed | 14.8 | 24.4 | 35.8 | **36.8** |
+| Coverage | 40% | 66% | 92% | 99% |
+| Objects still waiting for review at the end | 0.2 | 3.0 | 38.6 | **100** |
+| Longest wait for a battery swap | 46 s | 95 s | 136 s | **336 s** |
+| Messages received per station (per s) | 53 | 85 | 201 | 412 |
+| Station CPU (% of one core) | 4% | 6% | 10% | 17% |
+| Station event-loop lag, 95th pct | 13 ms | 15 ms | 24 ms | **77 ms** |
+| Raft commit time, 95th pct | 33 ms | 34 ms | 34 ms | 33 ms |
+| Time without a leader, errors | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+
+**Finding 1: more drones find more people, with diminishing returns.** Going from 2 to 4
+and from 4 to 8 drones each adds about 12 victims detected; going from 8 to 12 adds
+about 6, because 8 drones already cover 92% of the map. Past that point, more drones
+mostly search the same ground again.
+
+**Finding 2: the people are the bottleneck, not the computers.** From 8 to 12 drones,
+6 more victims are detected but only 1 more is confirmed: 100 objects are still waiting
+for the two analysts at the end of the mission (39 with 8 drones). The battery crew is
+the second bottleneck: the longest wait for a swap grows from 1.5 to almost 6 minutes.
+A larger fleet needs more analysts and a second swap point, not faster software.
+
+**Finding 3: the stations keep up, but the first strain is visible.** Commit time stays
+at about 33 ms, no station lost its leader and no error was logged at any size; a
+station uses at most 17% of one CPU core. But traffic grows faster than the fleet:
+three times the drones (4 to 12) means about five times the messages per station,
+because every node hears every other node (full mesh), and drones relay for each
+other. The event-loop lag shows it: about 15 ms up to 4 drones (that is the Windows
+timer tick, the floor), 24 ms at 8, 77 ms at 12 (worst moment 0.2-0.35 s). That is
+still far below the 1-2 s election timeout and the 3 s failure detector, so nothing
+breaks, but it is the trend that would break first.
+
+**Trade-off and limit.** The full mesh is simple and has no single point of failure,
+but its cost grows with the square of the fleet. Extrapolating the lag, a few dozen
+drones on one station computer would start to delay heartbeats and trigger false
+elections; a large fleet would need drones to talk only to stations and their
+neighbours (or a hierarchy of stations). All processes ran on one laptop (about 2 CPU
+cores per 12-drone mission), so this measures the design on one machine, not a real
+radio network.
+
+*Measurement note.* Windows starts Python processes about 2 s apart, so a 12-drone
+mission needs about a minute before every process is up; this experiment waits 75 s and
+refuses any run where a process started late. The same check revealed that some runs
+of experiment 5b started their last process up to 10 mission minutes late (the runner
+only checked the stations there); all three strategies were affected alike, but those
+numbers are noisier than they should be.
+
 ---
 
 ## How these map to the problems we set out to solve
@@ -252,6 +384,8 @@ measures it in every run.
 | Duplicate sightings | clustering by position + signature, suppression of known victims | Exp. 3: strong |
 | Ground station removal | Raft replication, forwarding, provisional verdicts | Exp. 4: strong |
 | Area distribution | sortie-sized jobs, leases, POA x POD tasking | Exp. 5b: strong when the area exceeds flight time |
+| Lost drone's work | lease to the battery deadline, fencing tokens | Exp. 4c: a shorter lease is faster but takes jobs from live drones |
 | Battery | bingo, swap queue, staggered launch, leftover work | Exp. 6: strong |
 | Radio jamming (no radio at all) | jam detection, dock link at base, upload trips, radio-jammed alert | Exp. 7 and 8: strong |
 | Every station down at once | state on disk, recovery grace, progress with coverage, late progress | Section 9: single runs |
+| Fleet size (load) | full mesh, Raft, two analysts, one swap point | Exp. 10: computers keep up to 12 drones; people and swaps are the bottleneck |

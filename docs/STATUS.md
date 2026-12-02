@@ -1,7 +1,7 @@
 # Build status and decisions (handoff notes)
 
-Living notes for whoever continues the build. The components, what each is built with
-and its caveats are in COMPONENTS.docx. This file records what is built, what was decided
+Living notes for whoever continues the build. Every component and its settings are in
+[SETTINGS.md](SETTINGS.md). This file records what is built, what was decided
 while building (some of it differs from or adds to the original design), measured
 results, and what comes next.
 
@@ -38,7 +38,7 @@ leader offers command to the bot ic-2 (acting commander).
 | 6 | Battery drain in the air, bingo (way home + reserve), swap queue at base (one at a time, first come first served), naive vs staggered launch, leftover work first | `step6.yaml` |
 | 9 | Lost-progress fix: job progress stored with coverage (survives every station restarting), recovery grace for a new leader, late progress accepted, releases held for the next leader. Radio-denial contingency: jam detection on drones (noise + silence) and stations (radio_jammed alert), fly home to upload, dock link at base, break off a job to report old sightings | `stations_down.yaml`, `jam_full.yaml`, `jam_temp.yaml` |
 
-Tests: 93 passing (`tests/`), including a simulated-network consensus suite and a 60-schedule Raft fuzz (run ad hoc).
+Tests: 99 passing (`tests/`), including a simulated-network consensus suite and a 60-schedule Raft fuzz (run ad hoc).
 
 ## Decisions made while building (beyond or different from the document)
 
@@ -159,14 +159,32 @@ Tests: 93 passing (`tests/`), including a simulated-network consensus suite and 
   before the fix, 0 after.
 
 **Experiments (step 8)**
-- `python -m sar.tools.experiments` runs 6 experiments x variants x seeds (10 seeds = 150 runs, about 35 min with --parallel 8) at clock x50, into `results/experiments/` (runs.csv, summary.md, charts). Findings and trade-offs: [docs/RESULTS.md](RESULTS.md).
+- `python -m sar.tools.experiments` runs 12 experiments x variants x seeds at clock x50 (fleet at x25), into `results/experiments/` (runs.csv, summary.md, charts): 290 missions in total (10 seeds, 5 for jam, jam_report and fleet). Findings and trade-offs: [RESULTS.md](RESULTS.md).
+- The runner spaces out mission start-ups (4 real s apart), gives each mission a head start, and throws away and reruns any mission whose stations (or, for fleet, every process) were ready later than 60 mission seconds: on an overloaded laptop a late start silently shortens the mission.
+- Runs are seeded but not bit-for-bit repeatable: every node is its own process on a real-time clock, so scheduling moves timings slightly. Rerunning one mission (messaging, seed 42) twice gave coverage 89.2% and 91.6% against 88.9% stored. Compare means and ranges, not single runs.
+- Results measured on older code: messaging, radio_loss, dedup, tasking and launch ran on 24 Nov, before the jam contingency, the lost-progress fix and pre-vote. Their scenarios have no station faults and no jam, so the conclusions hold; exact numbers would move slightly on a rerun.
 - Mission clock is pausable and its speed adjustable from the control center (timeline published on the control channel; network protocols keep real time). Drone movement uses half-cell sub-steps so results do not depend on clock speed.
+
+**Raft pre-vote, lease cap and load (step 10)**
+- Raft pre-vote and leader stickiness (Ongaro's thesis, 9.6), both on by default
+  (`consensus.pre_vote`, `consensus.leader_stickiness`): a station that only lost its link
+  to the leader can no longer raise the term and depose it. Experiment `prevote`: highest
+  term 6.7 to 2.2, no decision lost either way; the price is a slower real failover.
+- Optional lease cap (`planner.lease_job_factor`, off by default): lease life =
+  min(battery left, factor x (job + flight home)). Experiment `lease_cap`: a lost drone's
+  job comes back ~3 minutes sooner at 1.5 x, but leases are taken from live drones more
+  often and coverage drops. Kept off: the battery deadline is never wrong.
+- Every process reports its load in `node_stats` (messages in and out, bytes, CPU,
+  event-loop lag every 100 ms). Experiment `fleet` (2 to 12 drones): the computers keep
+  up; people reviewing and the one swap point are the bottleneck.
+- The control center recomputes live metrics at most every 20 x the time the last
+  computation took, so a long mission does not slow it down.
+- Operator UI deep links for demos: `?tab=drones|stations|command`, `?claim=1`.
 
 ## Next
 
-1. Walk the user through the architecture and main decisions; run the demo together.
-2. Update the architecture document (artifact) with what changed while building; then the slides.
-
-Not yet done from the design: Cristian clock sync (single machine so far), multi-machine/docker deployment (sockets bind 127.0.0.1), phi-accrual detector.
-
-After the build: walk the user through the architecture and main decisions, run a demo, update the architecture document, then slides.
+Not done from the design: Cristian clock sync (single machine so far), multi-machine/docker
+deployment (sockets bind 127.0.0.1), phi-accrual detector, authentication, log compaction
+and changing the set of stations. Very large maps stall: at 900 x 900 cells the
+stations' first map request timed out and the planner made hundreds of thousands of tiny
+jobs. Experiments use at most 75 x 75 cells (1.5 km).

@@ -86,6 +86,10 @@ class Node:
         self.heard_at: dict[str, float] = {}  # transmitter -> last time a packet from it got through (real)
         self.counters = Counter()
         self.dup_kinds = Counter()
+        # Load (does this process keep up?): start of its life, CPU used, event-loop lateness.
+        self.started_real = time.monotonic()
+        self.cpu_start = time.process_time()
+        self.lag_ms: list[float] = []  # how late each 100 ms timer fired, this stats period
 
     # -- sending ---------------------------------------------------------------
 
@@ -112,12 +116,14 @@ class Node:
 
     async def _transmit(self, env: Envelope) -> None:
         env.pos = self.pos  # the link model needs the transmitter's position
+        self.counters["wire_out"] += 1
         await self.bus.send(env.pack())
 
     async def _relay(self, env: Envelope) -> None:
         copy = Envelope(env.src, env.seq, env.kind, env.body, env.dst, env.epoch, env.lamport,
                         self.pos, env.ttl - 1, self.id, env.attempt)
         self.counters["relayed"] += 1
+        self.counters["wire_out"] += 1
         await self.bus.send(copy.pack())
 
     # -- receiving -------------------------------------------------------------
@@ -126,6 +132,8 @@ class Node:
         loop = asyncio.get_running_loop()
         while True:
             data = await self.bus.recv()
+            self.counters["wire_in"] += 1
+            self.counters["wire_in_bytes"] += len(data)
             try:
                 env = Envelope.unpack(data)
             except Exception as exc:
@@ -218,11 +226,19 @@ class Node:
                 self.events.emit(f"node_{state}", peer=node)
                 self.on_membership(node, state)
 
+    async def _lag_loop(self) -> None:
+        """Event-loop lag: a busy process wakes its timers late (every message waits as long)."""
+        while True:
+            t0 = time.monotonic()
+            await asyncio.sleep(0.1)
+            self.lag_ms.append(max(0.0, (time.monotonic() - t0 - 0.1) * 1000))
+
     async def _stats_loop(self) -> None:
         while True:
             await asyncio.sleep(STATS_PERIOD_REAL_S)
             links = {src: dict(c) for src, c in self.link_counts.items()}
             self.link_counts.clear()
+            lag, self.lag_ms = self.lag_ms, []
             self.events.emit(
                 "node_stats",
                 links=links,
@@ -233,6 +249,10 @@ class Node:
                 outbox_dropped=self.outbox.dropped,
                 suspected=sorted(self.fd.suspected),
                 duplicates_by_kind=dict(self.dup_kinds),
+                uptime_real_s=round(time.monotonic() - self.started_real, 2),
+                cpu_s=round(time.process_time() - self.cpu_start, 3),
+                lag_ms_max=round(max(lag), 1) if lag else 0.0,
+                lag_ms_mean=round(sum(lag) / len(lag), 2) if lag else 0.0,
                 **dict(self.counters),
             )
 
@@ -278,6 +298,7 @@ class Node:
         self.spawn(self._outbox_loop())
         self.spawn(self._fd_loop())
         self.spawn(self._stats_loop())
+        self.spawn(self._lag_loop())
         await self.main()
         # main() returning does not stop the node: keep serving messages.
         await asyncio.Event().wait()

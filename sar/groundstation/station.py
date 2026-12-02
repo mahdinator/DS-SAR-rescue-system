@@ -541,6 +541,10 @@ class GroundStation(Node):
             work, home = self.tasker.sortie_s(s, a["x"], a["y"])
             # The lease lasts as long as the drone can possibly stay up: its battery.
             life = battery if battery is not None else 3 * (work + home)
+            # Optional cap by the job: a drone lost early in a short job frees it sooner.
+            factor = self.pcfg.get("lease_job_factor")
+            if factor:
+                life = min(life, float(factor) * (work + home))
             deadline = round(self.clock.now() + life + grace, 1)
             self.inflight.add(s.id)
             try:

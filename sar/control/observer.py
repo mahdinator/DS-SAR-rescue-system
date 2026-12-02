@@ -47,6 +47,7 @@ class Observer:
         self.detected_victims: set[str] = set()
         self.metrics: dict = {}
         self._metrics_at = 0.0
+        self._metrics_cost = 0.0
 
     # -- reading the log -------------------------------------------------------------
 
@@ -71,8 +72,12 @@ class Observer:
                 continue
             self.events.append(e)
             self._apply(e)
-        if time.monotonic() - self._metrics_at > METRICS_EVERY_S:
+        # Metrics are recomputed from the whole log, which keeps growing: wait at least
+        # 20x as long as the last computation took (at most ~5% of one core), never under 3 s.
+        if time.monotonic() - self._metrics_at > max(METRICS_EVERY_S, 20 * self._metrics_cost):
+            t0 = time.monotonic()
             self.metrics = compute(self.events)
+            self._metrics_cost = time.monotonic() - t0
             self._metrics_at = time.monotonic()
 
     def _say(self, e: dict, kind: str, text: str, level: str = "info") -> None:

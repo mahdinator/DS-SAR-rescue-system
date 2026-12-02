@@ -81,6 +81,9 @@ DEFAULTS: dict = {
         "fill": 0.9,  # sortie planner: fraction of the battery budget a job from base may use
         "strategy": None,
         "lease_grace_s": 60.0,  # lease deadline = assignment + battery left + this
+        # Cap the lease by the job: life = min(battery left, factor x (job + flight home)).
+        # None = battery only (a drone lost early in a short job holds it until its battery would be empty).
+        "lease_job_factor": None,
         # A new leader expires no lease for this long (real s); None = failure-detector
         # timeout + 2 job-request retries, so drones can reconnect and report first.
         "recovery_grace_real_s": None,
@@ -143,6 +146,11 @@ DEFAULTS: dict = {
         "kind": "raft",
         "heartbeat_real_s": 0.15,
         "election_timeout_real_s": [1.0, 2.0],
+        # Raft extensions: a timed-out follower asks first whether it could win (pre-vote),
+        # and a station that hears a working leader refuses votes (stickiness). Together they
+        # stop a station that only lost its own link to the leader from deposing it.
+        "pre_vote": True,
+        "leader_stickiness": True,
         "pb_takeover_real_s": 1.5,
         "commit_timeout_real_s": 2.0,
         "leader_timeout_real_s": 2.0,

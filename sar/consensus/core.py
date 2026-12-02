@@ -330,21 +330,45 @@ class Replica:
 
 
 class Raft(Replica):
+    """Raft, with two optional extensions (both on by default; Ongaro's thesis, section 9.6):
+
+    pre_vote:          a follower that times out first asks "would you vote for me in
+                       term T+1?" without raising its own term. Only if a majority says yes
+                       does it start a real election. A station that merely lost its link to
+                       a working leader therefore cannot raise the term and depose it.
+    leader_stickiness: a station that heard a leader within the minimum election timeout
+                       refuses votes (and pre-votes): the cluster already has a working leader.
+
+    Without them, one cut link between the leader and one follower makes leadership
+    flip back and forth for as long as the cut lasts (safe, but leaderless for 1-2 s
+    at each flip)."""
+
     kind = "raft"
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         lo, hi = self.cfg.get("election_timeout_real_s", [1.0, 2.0])
         self.et_lo, self.et_hi = float(lo), float(hi)
+        self.pre_vote = bool(self.cfg.get("pre_vote", True))
+        self.stickiness = bool(self.cfg.get("leader_stickiness", True))
         self.votes: set[str] = set()
+        self.prevotes: set[str] = set()
+        self.prevoting = False
         self._reset_deadline()
         if not self.peers:
             self.deadline = self.now()  # a single station elects itself at once
+
+    def _has_live_leader(self) -> bool:
+        """Leader stickiness: I am the leader, or I heard one within the minimum timeout."""
+        if self.is_leader():
+            return True
+        return self.leader is not None and self.now() - self.leader_heard < self.et_lo
 
     def _reset_deadline(self) -> None:
         self.deadline = self.now() + self.rng.uniform(self.et_lo, self.et_hi)
 
     def _heard_leader(self) -> None:
+        self.prevoting = False
         self._reset_deadline()
 
     def _up_to_date(self, last_term: int, last_index: int) -> bool:
@@ -363,9 +387,26 @@ class Raft(Replica):
                 self._set_role("follower", None)
                 self._reset_deadline()
         elif now >= self.deadline:
-            self._start_election()
+            if self.pre_vote and self.peers:
+                self._start_prevote()
+            else:
+                self._start_election()
+
+    def _vote_request(self, kind: str, term: int) -> dict:
+        return {"type": kind, "term": term, "candidate": self.me,
+                "last_index": self.last_index(), "last_term": self.term_at(self.last_index())}
+
+    def _start_prevote(self) -> None:
+        """Ask for votes for term+1 without changing my term (nothing is persisted)."""
+        self.prevoting = True
+        self.prevotes = {self.me}
+        self._reset_deadline()
+        self.on_event("prevote", term=self.term + 1)
+        for p in self.peers:
+            self.send(p, self._vote_request("prevote_request", self.term + 1))
 
     def _start_election(self) -> None:
+        self.prevoting = False
         self._set_term(self.term + 1, self.me)
         self._set_role("candidate", None)
         self.votes = {self.me}
@@ -374,12 +415,26 @@ class Raft(Replica):
             self._become_leader()
             return
         for p in self.peers:
-            self.send(p, {"type": "vote_request", "term": self.term, "candidate": self.me,
-                          "last_index": self.last_index(), "last_term": self.term_at(self.last_index())})
+            self.send(p, self._vote_request("vote_request", self.term))
 
     def _on_other(self, src: str, m: dict) -> None:
         t = m.get("type")
-        if t == "vote_request":
+        if t == "prevote_request":
+            # Would I vote for you in that term? Answer only; change nothing.
+            grant = (m["term"] > self.term and self._up_to_date(m["last_term"], m["last_index"])
+                     and not self._has_live_leader())
+            self.send(src, {"type": "prevote_reply", "term": self.term, "proposed": m["term"], "granted": grant})
+        elif t == "prevote_reply":
+            if self.prevoting and m["proposed"] == self.term + 1 and m["granted"]:
+                self.prevotes.add(src)
+                if len(self.prevotes) >= self.majority():
+                    self._start_election()
+        elif t == "vote_request":
+            if self.stickiness and self._has_live_leader() and m["candidate"] != self.leader:
+                # A working leader exists: refuse without adopting the candidate's term.
+                self.on_event("vote_refused_sticky", candidate=m["candidate"], term=m["term"])
+                self.send(src, {"type": "vote_reply", "term": self.term, "granted": False})
+                return
             if m["term"] > self.term:
                 self._become_follower(m["term"], None)
             grant = (m["term"] == self.term and self.voted_for in (None, m["candidate"])

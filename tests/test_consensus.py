@@ -8,7 +8,7 @@ DT = 0.05
 
 
 class Net:
-    def __init__(self, kind, ids, seed=1):
+    def __init__(self, kind, ids, seed=1, cfg=None):
         self.t = 0.0
         self.rng = random.Random(seed)
         self.queue = []  # (deliver_at, src, dst, msg)
@@ -22,7 +22,7 @@ class Net:
         for i in ids:
             self.nodes[i] = cls(
                 i, ids, send=lambda dst, m, src=i: self._send(src, dst, m), now=lambda: self.t,
-                apply=lambda idx, cmd, me=i: self.applied[me].append((idx, cmd.get("cid"))), cfg=CFG,
+                apply=lambda idx, cmd, me=i: self.applied[me].append((idx, cmd.get("cid"))), cfg=cfg or CFG,
                 rng=random.Random(f"{seed}-{i}"), on_orphans=lambda cmds, me=i: self.orphans[me].extend(cmds),
                 on_event=lambda ev, me=i, **kw: self._event(me, ev, kw),
                 on_reset=lambda me=i: self.applied[me].clear(),
@@ -111,6 +111,51 @@ def test_raft_leader_isolated_majority_elects_new_and_minority_cannot_commit():
     assert_prefix_consistent(net)
     assert "lonely" in [c.get("cid") for c in net.orphans[old]]  # handed back for re-submission
     assert all(lost == 0 for lost in net.lost.values())
+
+
+def single_cut(cfg, seed=4, seconds=20):
+    """Cut only the link between the leader and one follower. Returns how often the term
+    rose, the time without any leader (s) and the time the original leader was in charge."""
+    net = Net("raft", ["gs-1", "gs-2", "gs-3"], seed=seed, cfg=cfg)
+    net.run(4)
+    leader = net.leaders()[0]
+    follower = next(i for i in net.nodes if i != leader)
+    term0 = net.nodes[leader].term
+    net.cut(leader, follower)
+    leaderless = original = 0.0
+    for k in range(int(seconds / 0.1)):
+        net.run(0.1)
+        now = net.leaders()
+        leaderless += 0.1 if not now else 0
+        original += 0.1 if now == [leader] else 0
+        if now and k % 5 == 0:
+            assert net.submit(now[0], f"c{k}")
+    net.heal()
+    net.run(3)
+    assert_prefix_consistent(net)
+    assert all(lost == 0 for lost in net.lost.values())
+    return max(n.term for n in net.nodes.values()) - term0, leaderless, original
+
+
+def test_single_cut_link_without_extensions_keeps_forcing_elections():
+    term_rise, leaderless, _ = single_cut({**CFG, "pre_vote": False, "leader_stickiness": False})
+    # The cut-off follower cannot win (its log falls behind) but keeps raising the term,
+    # which makes the leader step down again and again: safe, but repeatedly leaderless.
+    assert term_rise >= 5 and leaderless > 0.5
+
+
+def test_single_cut_link_with_prevote_and_stickiness_changes_nothing():
+    term_rise, leaderless, original = single_cut({**CFG, "pre_vote": True, "leader_stickiness": True})
+    assert term_rise == 0 and leaderless == 0 and original >= 19.9
+
+
+def test_prevote_still_elects_when_the_leader_really_dies():
+    net = Net("raft", ["gs-1", "gs-2", "gs-3"], seed=5, cfg={**CFG, "pre_vote": True, "leader_stickiness": True})
+    net.run(4)
+    old = net.leaders()[0]
+    net.down.add(old)
+    net.run(6)
+    assert len(net.leaders()) == 1 and net.leaders()[0] != old
 
 
 def test_raft_survives_leader_crash():
